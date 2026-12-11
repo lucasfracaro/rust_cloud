@@ -1,0 +1,310 @@
+//! Google Drive API v3.
+
+use super::{AccountInfo, Backend, Change, RemoteItem};
+use crate::auth::{self, ClientConfig};
+use anyhow::{Result, bail};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use std::time::Duration;
+
+const API: &str = "https://www.googleapis.com/drive/v3";
+const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
+const FILE_FIELDS: &str = "id,name,mimeType,parents,size,modifiedTime,md5Checksum,trashed";
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DriveFile {
+    pub id: String,
+    pub name: String,
+    pub mime_type: String,
+    #[serde(default)]
+    pub parents: Vec<String>,
+    /// Drive sends sizes as strings; Google Docs have none.
+    pub size: Option<String>,
+    pub modified_time: Option<String>,
+    pub md5_checksum: Option<String>,
+    #[serde(default)]
+    pub trashed: bool,
+}
+
+impl From<DriveFile> for RemoteItem {
+    fn from(f: DriveFile) -> Self {
+        RemoteItem {
+            is_dir: f.mime_type == FOLDER_MIME,
+            size: f.size.and_then(|s| s.parse().ok()),
+            parent: f.parents.into_iter().next(),
+            id: f.id,
+            name: f.name,
+            mtime: f.modified_time,
+            md5: f.md5_checksum,
+            mime: f.mime_type,
+            trashed: f.trashed,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FileList {
+    next_page_token: Option<String>,
+    #[serde(default)]
+    files: Vec<DriveFile>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DriveChange {
+    #[serde(default)]
+    change_type: Option<String>,
+    #[serde(default)]
+    removed: bool,
+    file_id: Option<String>,
+    file: Option<DriveFile>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChangeList {
+    next_page_token: Option<String>,
+    new_start_page_token: Option<String>,
+    #[serde(default)]
+    changes: Vec<DriveChange>,
+}
+
+/// Turns one Drive change into ours. Shared-drive changes and changes without
+/// a file id are ignored.
+fn convert(c: DriveChange) -> Option<Change> {
+    if c.change_type.as_deref().is_some_and(|t| t != "file") {
+        return None;
+    }
+    if c.removed {
+        return c.file_id.map(Change::Removed);
+    }
+    match c.file {
+        Some(f) => Some(Change::Upsert(f.into())),
+        None => c.file_id.map(Change::Removed),
+    }
+}
+
+pub struct GDrive {
+    cfg: ClientConfig,
+    refresh_token: String,
+    access: Option<(String, u64)>,
+    http: ureq::Agent,
+}
+
+impl GDrive {
+    pub fn new(cfg: ClientConfig, refresh_token: String) -> Self {
+        let http = ureq::Agent::new_with_config(
+            ureq::Agent::config_builder()
+                .http_status_as_error(false)
+                .timeout_global(Some(Duration::from_secs(120)))
+                .build(),
+        );
+        Self {
+            cfg,
+            refresh_token,
+            access: None,
+            http,
+        }
+    }
+
+    fn token(&mut self) -> Result<String> {
+        if let Some((tok, exp)) = &self.access
+            && auth::now() + 60 < *exp
+        {
+            return Ok(tok.clone());
+        }
+        let t = auth::refresh(&self.cfg, &self.refresh_token)?;
+        let exp = auth::now() + t.expires_in.unwrap_or(3600);
+        self.access = Some((t.access_token.clone(), exp));
+        Ok(t.access_token)
+    }
+
+    /// GET with retries: a new token on 401, waits on 429 and 5xx.
+    fn get<T: DeserializeOwned>(&mut self, path: &str, query: &[(&str, &str)]) -> Result<T> {
+        let mut wait = Duration::from_millis(500);
+        for attempt in 0..6 {
+            let token = self.token()?;
+            let mut req = self
+                .http
+                .get(format!("{API}/{path}"))
+                .header("Authorization", format!("Bearer {token}"));
+            for (k, v) in query {
+                req = req.query(*k, *v);
+            }
+            let mut resp = req.call()?;
+            let status = resp.status().as_u16();
+            let body = resp
+                .body_mut()
+                .with_config()
+                .limit(64 << 20)
+                .read_to_string()?;
+            match status {
+                200..=299 => return Ok(serde_json::from_str(&body)?),
+                401 if attempt == 0 => self.access = None,
+                403 if body.contains("rateLimitExceeded")
+                    || body.contains("userRateLimitExceeded") =>
+                {
+                    std::thread::sleep(wait);
+                    wait *= 2;
+                }
+                429 | 500..=599 => {
+                    std::thread::sleep(wait);
+                    wait *= 2;
+                }
+                _ => bail!("Drive API {path}: HTTP {status}: {body}"),
+            }
+        }
+        bail!("Drive API {path}: gave up after several retries")
+    }
+}
+
+impl Backend for GDrive {
+    fn kind(&self) -> &'static str {
+        "gdrive"
+    }
+
+    fn account(&mut self) -> Result<AccountInfo> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct User {
+            email_address: Option<String>,
+            display_name: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct Quota {
+            limit: Option<String>,
+            usage: Option<String>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct About {
+            user: User,
+            storage_quota: Option<Quota>,
+        }
+        let a: About = self.get(
+            "about",
+            &[(
+                "fields",
+                "user(emailAddress,displayName),storageQuota(limit,usage)",
+            )],
+        )?;
+        Ok(AccountInfo {
+            email: a.user.email_address.unwrap_or_default(),
+            display_name: a.user.display_name.unwrap_or_default(),
+            used_bytes: a
+                .storage_quota
+                .as_ref()
+                .and_then(|q| q.usage.as_ref()?.parse().ok()),
+            limit_bytes: a
+                .storage_quota
+                .as_ref()
+                .and_then(|q| q.limit.as_ref()?.parse().ok()),
+        })
+    }
+
+    fn root_id(&mut self) -> Result<String> {
+        #[derive(Deserialize)]
+        struct Id {
+            id: String,
+        }
+        Ok(self.get::<Id>("files/root", &[("fields", "id")])?.id)
+    }
+
+    fn start_cursor(&mut self) -> Result<String> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Start {
+            start_page_token: String,
+        }
+        Ok(self
+            .get::<Start>("changes/startPageToken", &[])?
+            .start_page_token)
+    }
+
+    fn list_all(&mut self, sink: &mut dyn FnMut(Vec<RemoteItem>) -> Result<()>) -> Result<()> {
+        let fields = format!("nextPageToken,files({FILE_FIELDS})");
+        let mut page: Option<String> = None;
+        loop {
+            let mut q = vec![
+                ("q", "trashed = false"),
+                ("spaces", "drive"),
+                ("corpora", "user"),
+                ("pageSize", "1000"),
+                ("fields", fields.as_str()),
+            ];
+            if let Some(p) = &page {
+                q.push(("pageToken", p.as_str()));
+            }
+            let list: FileList = self.get("files", &q)?;
+            sink(list.files.into_iter().map(RemoteItem::from).collect())?;
+            match list.next_page_token {
+                Some(p) => page = Some(p),
+                None => return Ok(()),
+            }
+        }
+    }
+
+    fn changes(&mut self, cursor: &str) -> Result<(Vec<Change>, String)> {
+        let fields = format!(
+            "nextPageToken,newStartPageToken,changes(changeType,removed,fileId,file({FILE_FIELDS}))"
+        );
+        let mut out = Vec::new();
+        let mut page = cursor.to_string();
+        loop {
+            let list: ChangeList = self.get(
+                "changes",
+                &[
+                    ("pageToken", page.as_str()),
+                    ("pageSize", "1000"),
+                    ("spaces", "drive"),
+                    ("includeRemoved", "true"),
+                    ("fields", fields.as_str()),
+                ],
+            )?;
+            out.extend(list.changes.into_iter().filter_map(convert));
+            if let Some(next) = list.new_start_page_token {
+                return Ok((out, next));
+            }
+            match list.next_page_token {
+                Some(p) => page = p,
+                None => bail!("Drive changes: answer without a next page or a new start token"),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_drive_files_and_changes() {
+        let list: ChangeList = serde_json::from_str(
+            r#"{"newStartPageToken":"42","changes":[
+                {"changeType":"file","removed":false,"fileId":"a","file":{"id":"a","name":"Notas.txt","mimeType":"text/plain","parents":["root1"],"size":"12","modifiedTime":"2026-12-01T10:00:00.000Z","md5Checksum":"x"}},
+                {"changeType":"file","removed":true,"fileId":"b"},
+                {"changeType":"drive","driveId":"d"},
+                {"changeType":"file","removed":false,"fileId":"c","file":{"id":"c","name":"Fotos","mimeType":"application/vnd.google-apps.folder","parents":["root1"],"trashed":true}}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(list.new_start_page_token.as_deref(), Some("42"));
+        let changes: Vec<Change> = list.changes.into_iter().filter_map(convert).collect();
+        assert_eq!(changes.len(), 3);
+        match &changes[0] {
+            Change::Upsert(i) => {
+                assert_eq!(i.size, Some(12));
+                assert_eq!(i.parent.as_deref(), Some("root1"));
+                assert!(!i.is_dir);
+            }
+            c => panic!("{c:?}"),
+        }
+        assert_eq!(changes[1], Change::Removed("b".into()));
+        match &changes[2] {
+            Change::Upsert(i) => assert!(i.is_dir && i.trashed),
+            c => panic!("{c:?}"),
+        }
+    }
+}

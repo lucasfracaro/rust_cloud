@@ -1,0 +1,373 @@
+//! Local copy of the cloud's tree (SQLite). Every listing is answered from
+//! here, so the file manager never waits for the network.
+
+use crate::backend::{Change, RemoteItem};
+use anyhow::{Context, Result};
+use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::HashMap;
+use std::path::Path;
+
+pub struct Db {
+    conn: Connection,
+}
+
+/// A child as it shows in the local folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub id: String,
+    /// Name in the local folder: unique among its siblings, no `/`.
+    pub local_name: String,
+    pub is_dir: bool,
+    pub size: Option<u64>,
+    pub mtime: Option<String>,
+    pub mime: String,
+    pub state: String,
+}
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS items(
+    id     TEXT PRIMARY KEY,
+    parent TEXT,
+    name   TEXT NOT NULL,
+    is_dir INTEGER NOT NULL,
+    size   INTEGER,
+    mtime  TEXT,
+    md5    TEXT,
+    mime   TEXT NOT NULL,
+    -- online | cached | pinned | uploading | conflict
+    state  TEXT NOT NULL DEFAULT 'online'
+);
+CREATE INDEX IF NOT EXISTS items_parent ON items(parent, name);
+CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+";
+
+/// A cloud name as a file name: `/` cannot appear in a Linux file name, so it
+/// becomes the full-width slash (as rclone does).
+pub fn sanitize(name: &str) -> String {
+    let s = name.replace('/', "\u{FF0F}");
+    match s.as_str() {
+        "" => "_".into(),
+        "." => "\u{FF0E}".into(),
+        ".." => "\u{FF0E}\u{FF0E}".into(),
+        _ => s,
+    }
+}
+
+/// `report.pdf` → `report (2).pdf`.
+fn numbered(name: &str, n: usize) -> String {
+    match name.rfind('.') {
+        Some(dot) if dot > 0 => format!("{} ({n}){}", &name[..dot], &name[dot..]),
+        _ => format!("{name} ({n})"),
+    }
+}
+
+impl Db {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
+        conn.execute_batch(SCHEMA)?;
+        Ok(Self { conn })
+    }
+
+    #[allow(dead_code)] // used by tests and the FUSE layer (E1)
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(SCHEMA)?;
+        Ok(Self { conn })
+    }
+
+    pub fn meta(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+            .optional()?)
+    }
+
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO meta(key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn begin(&self) -> Result<()> {
+        self.conn.execute_batch("BEGIN")?;
+        Ok(())
+    }
+
+    pub fn commit(&self) -> Result<()> {
+        self.conn.execute_batch("COMMIT")?;
+        Ok(())
+    }
+
+    pub fn rollback(&self) {
+        let _ = self.conn.execute_batch("ROLLBACK");
+    }
+
+    pub fn clear_items(&self) -> Result<()> {
+        self.conn.execute("DELETE FROM items", [])?;
+        Ok(())
+    }
+
+    /// Inserts or updates an item; a trashed item leaves the tree.
+    /// The local state (cached, pinned…) survives remote updates.
+    pub fn upsert(&self, it: &RemoteItem) -> Result<()> {
+        if it.trashed {
+            return self.remove(&it.id);
+        }
+        self.conn.execute(
+            "INSERT INTO items(id, parent, name, is_dir, size, mtime, md5, mime)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET parent = excluded.parent, name = excluded.name,
+                 is_dir = excluded.is_dir, size = excluded.size, mtime = excluded.mtime,
+                 md5 = excluded.md5, mime = excluded.mime",
+            params![
+                it.id,
+                it.parent,
+                it.name,
+                it.is_dir,
+                it.size.map(|s| s as i64),
+                it.mtime,
+                it.md5,
+                it.mime
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Removes an item and everything under it.
+    pub fn remove(&self, id: &str) -> Result<()> {
+        self.conn.execute(
+            "WITH RECURSIVE sub(id) AS (
+                 SELECT ?1 UNION SELECT items.id FROM items JOIN sub ON items.parent = sub.id
+             ) DELETE FROM items WHERE id IN sub",
+            [id],
+        )?;
+        Ok(())
+    }
+
+    pub fn apply(&self, change: &Change) -> Result<()> {
+        match change {
+            Change::Upsert(it) => self.upsert(it),
+            Change::Removed(id) => self.remove(id),
+        }
+    }
+
+    #[allow(dead_code)] // used by tests and the FUSE layer (E1)
+    pub fn get(&self, id: &str) -> Result<Option<RemoteItem>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, parent, name, is_dir, size, mtime, md5, mime FROM items WHERE id = ?1",
+                [id],
+                |r| {
+                    Ok(RemoteItem {
+                        id: r.get(0)?,
+                        parent: r.get(1)?,
+                        name: r.get(2)?,
+                        is_dir: r.get(3)?,
+                        size: r.get::<_, Option<i64>>(4)?.map(|s| s as u64),
+                        mtime: r.get(5)?,
+                        md5: r.get(6)?,
+                        mime: r.get(7)?,
+                        trashed: false,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Children of a folder with their local names. Siblings with the same
+    /// name (allowed in Drive) get " (2)", " (3)"… in a stable order (by id).
+    pub fn children(&self, parent: &str) -> Result<Vec<Entry>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, is_dir, size, mtime, mime, state FROM items
+             WHERE parent = ?1 ORDER BY name, id",
+        )?;
+        let rows = stmt.query_map([parent], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, bool>(2)?,
+                r.get::<_, Option<i64>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+            ))
+        })?;
+        let mut seen: HashMap<String, usize> = HashMap::new();
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, name, is_dir, size, mtime, mime, state) = row?;
+            let base = sanitize(&name);
+            let n = seen.entry(base.clone()).or_insert(0);
+            *n += 1;
+            let local_name = if *n == 1 { base } else { numbered(&base, *n) };
+            out.push(Entry {
+                id,
+                local_name,
+                is_dir,
+                size: size.map(|s| s as u64),
+                mtime,
+                mime,
+                state,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Finds the id of a path such as `Documentos/2026/notas.txt` under `root`.
+    pub fn resolve(&self, root: &str, path: &str) -> Result<Option<Entry>> {
+        let mut current = Entry {
+            id: root.to_string(),
+            local_name: String::new(),
+            is_dir: true,
+            size: None,
+            mtime: None,
+            mime: String::new(),
+            state: "online".into(),
+        };
+        for part in path.split('/').filter(|p| !p.is_empty() && *p != ".") {
+            if !current.is_dir {
+                return Ok(None);
+            }
+            match self
+                .children(&current.id)?
+                .into_iter()
+                .find(|e| e.local_name == part)
+            {
+                Some(e) => current = e,
+                None => return Ok(None),
+            }
+        }
+        Ok(Some(current))
+    }
+
+    /// Items reachable from `root`: (folders, files, bytes).
+    pub fn totals(&self, root: &str) -> Result<(u64, u64, u64)> {
+        Ok(self.conn.query_row(
+            "WITH RECURSIVE sub(id) AS (
+                 SELECT id FROM items WHERE parent = ?1
+                 UNION ALL SELECT items.id FROM items JOIN sub ON items.parent = sub.id
+             )
+             SELECT COALESCE(SUM(is_dir), 0), COALESCE(SUM(1 - is_dir), 0), COALESCE(SUM(size), 0)
+             FROM items WHERE id IN sub",
+            [root],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)? as u64,
+                    r.get::<_, i64>(1)? as u64,
+                    r.get::<_, i64>(2)? as u64,
+                ))
+            },
+        )?)
+    }
+
+    #[allow(dead_code)] // used by tests and the FUSE layer (E1)
+    pub fn count(&self) -> Result<u64> {
+        Ok(self
+            .conn
+            .query_row("SELECT COUNT(*) FROM items", [], |r| r.get::<_, i64>(0))? as u64)
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+
+    pub fn item(id: &str, parent: &str, name: &str, is_dir: bool) -> RemoteItem {
+        RemoteItem {
+            id: id.into(),
+            name: name.into(),
+            parent: Some(parent.into()),
+            is_dir,
+            size: if is_dir { None } else { Some(10) },
+            mtime: None,
+            md5: None,
+            mime: if is_dir {
+                "application/vnd.google-apps.folder".into()
+            } else {
+                "text/plain".into()
+            },
+            trashed: false,
+        }
+    }
+
+    #[test]
+    fn names_are_unique_and_valid() {
+        let db = Db::open_in_memory().unwrap();
+        db.upsert(&item("b", "r", "relatório.pdf", false)).unwrap();
+        db.upsert(&item("a", "r", "relatório.pdf", false)).unwrap();
+        db.upsert(&item("c", "r", "a/b", false)).unwrap();
+        db.upsert(&item("d", "r", "..", true)).unwrap();
+        let names: Vec<_> = db
+            .children("r")
+            .unwrap()
+            .into_iter()
+            .map(|e| e.local_name)
+            .collect();
+        assert_eq!(
+            names,
+            vec!["..", "a/b", "relatório.pdf", "relatório (2).pdf"]
+                .into_iter()
+                .map(|n| match n {
+                    ".." => "\u{FF0E}\u{FF0E}".to_string(),
+                    "a/b" => "a\u{FF0F}b".to_string(),
+                    n => n.to_string(),
+                })
+                .collect::<Vec<_>>()
+        );
+        // stable: the lower id keeps the plain name
+        assert_eq!(db.resolve("r", "relatório.pdf").unwrap().unwrap().id, "a");
+        assert_eq!(
+            db.resolve("r", "relatório (2).pdf").unwrap().unwrap().id,
+            "b"
+        );
+    }
+
+    #[test]
+    fn resolve_and_remove_subtree() {
+        let db = Db::open_in_memory().unwrap();
+        db.upsert(&item("docs", "r", "Documentos", true)).unwrap();
+        db.upsert(&item("y", "docs", "2026", true)).unwrap();
+        db.upsert(&item("n", "y", "notas.txt", false)).unwrap();
+        assert_eq!(
+            db.resolve("r", "/Documentos/2026/notas.txt")
+                .unwrap()
+                .unwrap()
+                .id,
+            "n"
+        );
+        assert!(db.resolve("r", "Documentos/notas.txt").unwrap().is_none());
+        assert!(
+            db.resolve("r", "Documentos/2026/notas.txt/x")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(db.totals("r").unwrap(), (2, 1, 10));
+        db.remove("docs").unwrap();
+        assert_eq!(db.count().unwrap(), 0);
+    }
+
+    #[test]
+    fn trashed_upsert_removes_and_state_survives_updates() {
+        let db = Db::open_in_memory().unwrap();
+        let mut f = item("f", "r", "a.txt", false);
+        db.upsert(&f).unwrap();
+        db.conn
+            .execute("UPDATE items SET state = 'pinned' WHERE id = 'f'", [])
+            .unwrap();
+        f.name = "b.txt".into();
+        db.upsert(&f).unwrap();
+        let e = db.resolve("r", "b.txt").unwrap().unwrap();
+        assert_eq!(e.state, "pinned");
+        f.trashed = true;
+        db.upsert(&f).unwrap();
+        assert!(db.get("f").unwrap().is_none());
+    }
+}
