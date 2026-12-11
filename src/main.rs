@@ -383,6 +383,8 @@ fn run_daemon(only: Option<String>, interval: u64) -> Result<()> {
         bail!("no clouds connected; run: rust_cloud account add gdrive");
     }
     if let Some(parent) = list[0].mount.parent() {
+        // Baloo only accepts folders that exist.
+        let _ = std::fs::create_dir_all(parent);
         desktop::exclude_from_indexer(parent);
     }
     let stop = Arc::new(AtomicBool::new(false));
