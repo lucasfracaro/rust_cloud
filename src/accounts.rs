@@ -13,6 +13,7 @@ pub const PROVIDERS: &[(&str, &str, bool)] = &[
     ("mega", "MEGA", false),
     ("onedrive", "OneDrive", false),
     ("dropbox", "Dropbox", false),
+    ("localdir", "Local folder", true),
 ];
 
 pub fn provider_label(id: &str) -> Option<&'static str> {
@@ -29,6 +30,9 @@ pub struct Account {
     pub mount: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub email: Option<String>,
+    /// `localdir` only: the folder that plays the cloud.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<PathBuf>,
 }
 
 impl Account {
@@ -38,6 +42,10 @@ impl Account {
 
     pub fn db_path(&self) -> PathBuf {
         crate::paths::db_path(&self.id)
+    }
+
+    pub fn cache_dir(&self) -> PathBuf {
+        crate::paths::data_dir().join(&self.id).join("cache")
     }
 }
 
@@ -154,6 +162,7 @@ impl Accounts {
             name,
             provider: provider.to_string(),
             email: email.map(str::to_string),
+            source: None,
         })
     }
 }

@@ -9,14 +9,14 @@ folder (`~/Clouds/Google Drive`, `~/Clouds/MEGA`…). Focused on KDE Plasma.
 
 ## Status
 
-Early work. Stage **E0** is in: sign-in through the browser, a local copy of the Drive tree
-(SQLite) kept up to date with the Drive change feed, and a CLI. The folder itself (FUSE) comes
-in E1.
+Early work. Stages **E0** and **E1** are in: sign-in through the browser, a local copy of the
+Drive tree (SQLite) kept up to date with the Drive change feed, and a read-only folder per account
+(FUSE) whose files are downloaded in 4 MB chunks as programs read them. Writing comes in E2.
 
 | Stage | What | State |
 | --- | --- | --- |
 | E0 | Sign-in, several accounts, listing and change feed, CLI | done |
-| E1 | Read-only FUSE folder, files downloaded on open, cache, Dolphin Places | next |
+| E1 | Read-only FUSE folder, files downloaded on open, cache, Dolphin Places | done |
 | E2 | Writing: create, edit, rename, move, delete (to the cloud's trash), upload queue | |
 | E3 | File states, "Keep on this device" / "Free up space" in Dolphin, tray icon | |
 | E4 | Dolphin overlay icons, settings window, Google Docs as links | |
@@ -39,8 +39,15 @@ cargo build --release
 ./target/release/rust_cloud account add gdrive   # opens the browser to sign in
 ./target/release/rust_cloud ls "Google Drive" -l
 ./target/release/rust_cloud status
-./target/release/rust_cloud watch                # keep syncing changes
+./target/release/rust_cloud daemon               # mount ~/Clouds/<name> and keep it in sync
+./target/release/rust_cloud service install      # or run it in the background at login
 ```
+
+Without a cloud account, a local folder can play the cloud:
+`rust_cloud account add localdir --path ~/some/folder --name Test`.
+
+`getfattr -n user.cloud.state FILE` tells whether a file is `online`, `partial`, `cached` or a
+`document` (Google Docs show up as `.desktop` links that open in the browser).
 
 The sign-in token is kept in the desktop keyring (KWallet or GNOME Keyring, through
 `secret-tool`).

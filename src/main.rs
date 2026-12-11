@@ -3,7 +3,11 @@
 mod accounts;
 mod auth;
 mod backend;
+mod cache;
+mod daemon;
 mod db;
+mod desktop;
+mod fs;
 mod paths;
 mod secrets;
 mod sync;
@@ -12,6 +16,8 @@ use accounts::{Account, Accounts};
 use anyhow::{Context, Result, bail};
 use backend::Backend;
 use clap::{Parser, Subcommand};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 #[derive(Parser)]
@@ -47,17 +53,39 @@ enum Cmd {
     },
     /// Accounts, item counts and last sync.
     Status,
+    /// Mount every account (or one) as a folder and keep it in sync, until
+    /// stopped. This is what the background service runs.
+    Daemon {
+        account: Option<String>,
+        #[arg(long, default_value_t = 30)]
+        interval: u64,
+    },
+    /// The background service (systemd user unit).
+    #[command(subcommand)]
+    Service(ServiceCmd),
+}
+
+#[derive(Subcommand)]
+enum ServiceCmd {
+    /// Install, enable and start it.
+    Install,
+    /// Stop, disable and remove it.
+    Uninstall,
 }
 
 #[derive(Subcommand)]
 enum AccountCmd {
     /// Connect a cloud: opens the browser to sign in.
     Add {
-        /// gdrive (more providers come through rclone)
+        /// gdrive, or localdir to try with a local folder (more providers
+        /// come through rclone)
         provider: String,
         /// Folder name; default: the provider's name.
         #[arg(long)]
         name: Option<String>,
+        /// localdir only: the folder that plays the cloud.
+        #[arg(long)]
+        path: Option<std::path::PathBuf>,
     },
     List,
     /// Disconnect an account and delete its local data.
@@ -66,7 +94,7 @@ enum AccountCmd {
     },
 }
 
-fn open_backend(acc: &Account) -> Result<Box<dyn Backend>> {
+fn open_backend(acc: &Account) -> Result<Arc<dyn Backend>> {
     match acc.provider.as_str() {
         "gdrive" => {
             let token = secrets::lookup(&acc.secret_key())?.with_context(|| {
@@ -75,11 +103,16 @@ fn open_backend(acc: &Account) -> Result<Box<dyn Backend>> {
                     acc.name
                 )
             })?;
-            Ok(Box::new(backend::gdrive::GDrive::new(
+            Ok(Arc::new(backend::gdrive::GDrive::new(
                 auth::ClientConfig::load()?,
                 token,
             )))
         }
+        "localdir" => Ok(Arc::new(backend::localdir::LocalDir::new(
+            acc.source
+                .clone()
+                .context("localdir account without a path")?,
+        ))),
         other => bail!(
             "{} is not supported yet; it will come through rclone (stage E5)",
             accounts::provider_label(other).unwrap_or(other)
@@ -104,13 +137,25 @@ fn human(bytes: u64) -> String {
 
 fn sync_one(acc: &Account) -> Result<()> {
     let db = db::Db::open(&acc.db_path())?;
-    let mut b = open_backend(acc)?;
-    let r = sync::sync(&db, b.as_mut())?;
+    let b = open_backend(acc)?;
+    let r = sync::sync(&db, b.as_ref())?;
     if r.full {
         println!("{}: full listing, {} items", acc.name, r.items);
     } else if r.items > 0 {
         println!("{}: {} changes", acc.name, r.items);
     }
+    Ok(())
+}
+
+fn add_localdir(name: Option<String>, path: Option<std::path::PathBuf>) -> Result<()> {
+    let mut accs = Accounts::load()?;
+    let path = std::fs::canonicalize(path.context("localdir needs --path FOLDER")?)?;
+    let mut acc = accs.new_account("localdir", name.as_deref(), None)?;
+    acc.source = Some(path.clone());
+    acc.email = Some(path.display().to_string());
+    accs.list.push(acc.clone());
+    accs.save()?;
+    println!("Added \"{}\" ({}).", acc.name, acc.mount.display());
     Ok(())
 }
 
@@ -126,7 +171,7 @@ fn add(provider: &str, name: Option<String>) -> Result<()> {
     let cfg = auth::ClientConfig::load()?;
     let tokens = auth::login(&cfg)?;
     let refresh = tokens.refresh_token.clone().unwrap();
-    let mut b = backend::gdrive::GDrive::new(cfg, refresh.clone());
+    let b = backend::gdrive::GDrive::new(cfg, refresh.clone());
     let info = b.account()?;
     if let Some(existing) = accs
         .list
@@ -148,7 +193,7 @@ fn add(provider: &str, name: Option<String>) -> Result<()> {
         acc.mount.display()
     );
     let db = db::Db::open(&acc.db_path())?;
-    let r = sync::sync(&db, &mut b)?;
+    let r = sync::sync(&db, &b)?;
     println!("Listed {} items.", r.items);
     Ok(())
 }
@@ -168,6 +213,7 @@ fn remove(key: &str) -> Result<()> {
     }
     accs.list.retain(|a| a.id != acc.id);
     accs.save()?;
+    let _ = desktop::remove_place(&acc);
     println!("Disconnected {}.", acc.name);
     Ok(())
 }
@@ -258,7 +304,17 @@ fn status() -> Result<()> {
 
 fn main() -> Result<()> {
     match Cli::parse().cmd {
-        Cmd::Account(AccountCmd::Add { provider, name }) => add(&provider, name),
+        Cmd::Account(AccountCmd::Add {
+            provider,
+            name,
+            path,
+        }) => {
+            if provider == "localdir" {
+                add_localdir(name, path)
+            } else {
+                add(&provider, name)
+            }
+        }
         Cmd::Account(AccountCmd::List) => {
             for a in Accounts::load()?.list {
                 println!(
@@ -307,5 +363,85 @@ fn main() -> Result<()> {
         },
         Cmd::Ls { path, long } => ls(path, long),
         Cmd::Status => status(),
+        Cmd::Daemon { account, interval } => run_daemon(account, interval),
+        Cmd::Service(ServiceCmd::Install) => service_install(),
+        Cmd::Service(ServiceCmd::Uninstall) => service_uninstall(),
     }
+}
+
+fn run_daemon(only: Option<String>, interval: u64) -> Result<()> {
+    let accs = Accounts::load()?;
+    let list: Vec<_> = match &only {
+        Some(k) => vec![
+            accs.find(k)
+                .cloned()
+                .with_context(|| format!("no account {k}"))?,
+        ],
+        None => accs.list.clone(),
+    };
+    if list.is_empty() {
+        bail!("no clouds connected; run: rust_cloud account add gdrive");
+    }
+    if let Some(parent) = list[0].mount.parent() {
+        desktop::exclude_from_indexer(parent);
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut mounted = Vec::new();
+    for acc in &list {
+        let result = open_backend(acc).and_then(|b| {
+            daemon::mount(acc, b, Duration::from_secs(interval.max(5)), stop.clone())
+        });
+        match result {
+            Ok(m) => {
+                let _ = desktop::add_place(acc);
+                eprintln!("{}: mounted at {}", acc.name, acc.mount.display());
+                mounted.push(m);
+            }
+            Err(e) => eprintln!("{}: {e:#}", acc.name),
+        }
+    }
+    if mounted.is_empty() {
+        bail!("no account could be mounted");
+    }
+    let mut signals = signal_hook::iterator::Signals::new([
+        signal_hook::consts::SIGINT,
+        signal_hook::consts::SIGTERM,
+    ])?;
+    signals.forever().next();
+    eprintln!("stopping");
+    stop.store(true, Ordering::Relaxed);
+    drop(mounted);
+    Ok(())
+}
+
+fn systemctl(args: &[&str]) -> Result<()> {
+    let status = std::process::Command::new("systemctl")
+        .arg("--user")
+        .args(args)
+        .status()?;
+    if !status.success() {
+        bail!("systemctl --user {} failed", args.join(" "));
+    }
+    Ok(())
+}
+
+fn service_install() -> Result<()> {
+    let exe = std::env::current_exe()?;
+    let path = desktop::unit_path();
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    std::fs::write(&path, desktop::unit_text(&exe))?;
+    systemctl(&["daemon-reload"])?;
+    systemctl(&["enable", "--now", "rust_cloud.service"])?;
+    systemctl(&["restart", "rust_cloud.service"])?;
+    println!("Service installed and running ({}).", path.display());
+    Ok(())
+}
+
+fn service_uninstall() -> Result<()> {
+    let path = desktop::unit_path();
+    let _ = systemctl(&["disable", "--now", "rust_cloud.service"]);
+    let _ = std::fs::remove_file(&path);
+    systemctl(&["daemon-reload"])?;
+    println!("Service removed.");
+    Ok(())
 }

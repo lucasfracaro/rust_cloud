@@ -2,6 +2,7 @@
 //! FUSE mount, file states, Dolphin integration) is the same for every cloud.
 
 pub mod gdrive;
+pub mod localdir;
 
 use anyhow::Result;
 
@@ -40,17 +41,29 @@ pub struct AccountInfo {
     pub limit_bytes: Option<u64>,
 }
 
-pub trait Backend {
+/// Shared by the FUSE threads and the sync thread, so every method takes `&self`.
+pub trait Backend: Send + Sync {
     /// Short name of the provider ("gdrive").
     #[allow(dead_code)]
     fn kind(&self) -> &'static str;
-    fn account(&mut self) -> Result<AccountInfo>;
+    fn account(&self) -> Result<AccountInfo>;
     /// Id of the user's root folder.
-    fn root_id(&mut self) -> Result<String>;
+    fn root_id(&self) -> Result<String>;
     /// A cursor that marks "now"; `changes` later returns what happened after it.
-    fn start_cursor(&mut self) -> Result<String>;
+    fn start_cursor(&self) -> Result<String>;
     /// Every item the user can see, in batches.
-    fn list_all(&mut self, sink: &mut dyn FnMut(Vec<RemoteItem>) -> Result<()>) -> Result<()>;
+    fn list_all(&self, sink: &mut dyn FnMut(Vec<RemoteItem>) -> Result<()>) -> Result<()>;
     /// Everything that changed since `cursor`, and the cursor to use next time.
-    fn changes(&mut self, cursor: &str) -> Result<(Vec<Change>, String)>;
+    fn changes(&self, cursor: &str) -> Result<(Vec<Change>, String)>;
+    /// `len` bytes of a file from `offset` (fewer at the end of the file).
+    fn download(&self, id: &str, offset: u64, len: u64) -> Result<Vec<u8>>;
+    /// Web address of an item, for documents that only exist online
+    /// (Google Docs, Sheets…).
+    fn web_link(&self, item: &RemoteItem) -> String;
+}
+
+/// A document with no file behind it (Google Docs, Sheets, Slides…). It shows
+/// as a `.desktop` link that opens it in the browser.
+pub fn is_online_document(mime: &str, is_dir: bool) -> bool {
+    !is_dir && mime.starts_with("application/vnd.google-apps.")
 }

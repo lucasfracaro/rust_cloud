@@ -204,7 +204,10 @@ impl Db {
         let mut out = Vec::new();
         for row in rows {
             let (id, name, is_dir, size, mtime, mime, state) = row?;
-            let base = sanitize(&name);
+            let mut base = sanitize(&name);
+            if crate::backend::is_online_document(&mime, is_dir) {
+                base.push_str(".desktop");
+            }
             let n = seen.entry(base.clone()).or_insert(0);
             *n += 1;
             let local_name = if *n == 1 { base } else { numbered(&base, *n) };

@@ -15,7 +15,7 @@ pub struct Report {
     pub items: u64,
 }
 
-pub fn sync(db: &Db, backend: &mut dyn Backend) -> Result<Report> {
+pub fn sync(db: &Db, backend: &dyn Backend) -> Result<Report> {
     let report = match db.meta(CURSOR)? {
         Some(cursor) => {
             let (changes, next) = backend.changes(&cursor)?;
@@ -40,7 +40,7 @@ pub fn sync(db: &Db, backend: &mut dyn Backend) -> Result<Report> {
 
 /// Full listing. The cursor is taken before listing, so nothing that changes
 /// during the listing is lost: it comes again in the next `changes`.
-fn full(db: &Db, backend: &mut dyn Backend) -> Result<Report> {
+fn full(db: &Db, backend: &dyn Backend) -> Result<Report> {
     let cursor = backend.start_cursor()?;
     let root = backend.root_id()?;
     let mut items = 0u64;
@@ -80,7 +80,7 @@ mod tests {
 
     struct Fake {
         files: Vec<RemoteItem>,
-        pending: Vec<Change>,
+        pending: std::sync::Mutex<Vec<Change>>,
         fail_listing: bool,
     }
 
@@ -88,16 +88,16 @@ mod tests {
         fn kind(&self) -> &'static str {
             "fake"
         }
-        fn account(&mut self) -> Result<AccountInfo> {
+        fn account(&self) -> Result<AccountInfo> {
             Ok(AccountInfo::default())
         }
-        fn root_id(&mut self) -> Result<String> {
+        fn root_id(&self) -> Result<String> {
             Ok("r".into())
         }
-        fn start_cursor(&mut self) -> Result<String> {
+        fn start_cursor(&self) -> Result<String> {
             Ok("1".into())
         }
-        fn list_all(&mut self, sink: &mut dyn FnMut(Vec<RemoteItem>) -> Result<()>) -> Result<()> {
+        fn list_all(&self, sink: &mut dyn FnMut(Vec<RemoteItem>) -> Result<()>) -> Result<()> {
             for chunk in self.files.chunks(2) {
                 sink(chunk.to_vec())?;
             }
@@ -106,26 +106,32 @@ mod tests {
             }
             Ok(())
         }
-        fn changes(&mut self, cursor: &str) -> Result<(Vec<Change>, String)> {
+        fn changes(&self, cursor: &str) -> Result<(Vec<Change>, String)> {
             let next = (cursor.parse::<u32>().unwrap() + 1).to_string();
-            Ok((std::mem::take(&mut self.pending), next))
+            Ok((std::mem::take(&mut *self.pending.lock().unwrap()), next))
+        }
+        fn download(&self, _: &str, _: u64, _: u64) -> Result<Vec<u8>> {
+            bail!("not used")
+        }
+        fn web_link(&self, _: &RemoteItem) -> String {
+            String::new()
         }
     }
 
     #[test]
     fn full_then_incremental() {
         let db = Db::open_in_memory().unwrap();
-        let mut b = Fake {
+        let b = Fake {
             files: vec![
                 item("d", "r", "Docs", true),
                 item("a", "d", "a.txt", false),
                 item("b", "r", "b.txt", false),
             ],
-            pending: vec![],
+            pending: Default::default(),
             fail_listing: false,
         };
         assert_eq!(
-            sync(&db, &mut b).unwrap(),
+            sync(&db, &b).unwrap(),
             Report {
                 full: true,
                 items: 3
@@ -136,9 +142,9 @@ mod tests {
 
         let mut moved = item("a", "r", "a.txt", false);
         moved.name = "renomeado.txt".into();
-        b.pending = vec![Change::Upsert(moved), Change::Removed("d".into())];
+        *b.pending.lock().unwrap() = vec![Change::Upsert(moved), Change::Removed("d".into())];
         assert_eq!(
-            sync(&db, &mut b).unwrap(),
+            sync(&db, &b).unwrap(),
             Report {
                 full: false,
                 items: 2
@@ -152,16 +158,16 @@ mod tests {
     #[test]
     fn failed_listing_leaves_nothing_half_done() {
         let db = Db::open_in_memory().unwrap();
-        let mut b = Fake {
+        let b = Fake {
             files: vec![
                 item("x", "r", "x", false),
                 item("y", "r", "y", false),
                 item("z", "r", "z", false),
             ],
-            pending: vec![],
+            pending: Default::default(),
             fail_listing: true,
         };
-        assert!(sync(&db, &mut b).is_err());
+        assert!(sync(&db, &b).is_err());
         assert_eq!(db.count().unwrap(), 0);
         assert!(db.meta(CURSOR).unwrap().is_none());
     }

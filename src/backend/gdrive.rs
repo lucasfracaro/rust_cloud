@@ -89,7 +89,7 @@ fn convert(c: DriveChange) -> Option<Change> {
 pub struct GDrive {
     cfg: ClientConfig,
     refresh_token: String,
-    access: Option<(String, u64)>,
+    access: std::sync::Mutex<Option<(String, u64)>>,
     http: ureq::Agent,
 }
 
@@ -104,25 +104,30 @@ impl GDrive {
         Self {
             cfg,
             refresh_token,
-            access: None,
+            access: Default::default(),
             http,
         }
     }
 
-    fn token(&mut self) -> Result<String> {
-        if let Some((tok, exp)) = &self.access
+    fn token(&self) -> Result<String> {
+        let mut access = self.access.lock().unwrap();
+        if let Some((tok, exp)) = &*access
             && auth::now() + 60 < *exp
         {
             return Ok(tok.clone());
         }
         let t = auth::refresh(&self.cfg, &self.refresh_token)?;
         let exp = auth::now() + t.expires_in.unwrap_or(3600);
-        self.access = Some((t.access_token.clone(), exp));
+        *access = Some((t.access_token.clone(), exp));
         Ok(t.access_token)
     }
 
+    fn forget_token(&self) {
+        *self.access.lock().unwrap() = None;
+    }
+
     /// GET with retries: a new token on 401, waits on 429 and 5xx.
-    fn get<T: DeserializeOwned>(&mut self, path: &str, query: &[(&str, &str)]) -> Result<T> {
+    fn get<T: DeserializeOwned>(&self, path: &str, query: &[(&str, &str)]) -> Result<T> {
         let mut wait = Duration::from_millis(500);
         for attempt in 0..6 {
             let token = self.token()?;
@@ -142,7 +147,7 @@ impl GDrive {
                 .read_to_string()?;
             match status {
                 200..=299 => return Ok(serde_json::from_str(&body)?),
-                401 if attempt == 0 => self.access = None,
+                401 if attempt == 0 => self.forget_token(),
                 403 if body.contains("rateLimitExceeded")
                     || body.contains("userRateLimitExceeded") =>
                 {
@@ -165,7 +170,7 @@ impl Backend for GDrive {
         "gdrive"
     }
 
-    fn account(&mut self) -> Result<AccountInfo> {
+    fn account(&self) -> Result<AccountInfo> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct User {
@@ -204,7 +209,7 @@ impl Backend for GDrive {
         })
     }
 
-    fn root_id(&mut self) -> Result<String> {
+    fn root_id(&self) -> Result<String> {
         #[derive(Deserialize)]
         struct Id {
             id: String,
@@ -212,7 +217,7 @@ impl Backend for GDrive {
         Ok(self.get::<Id>("files/root", &[("fields", "id")])?.id)
     }
 
-    fn start_cursor(&mut self) -> Result<String> {
+    fn start_cursor(&self) -> Result<String> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Start {
@@ -223,7 +228,7 @@ impl Backend for GDrive {
             .start_page_token)
     }
 
-    fn list_all(&mut self, sink: &mut dyn FnMut(Vec<RemoteItem>) -> Result<()>) -> Result<()> {
+    fn list_all(&self, sink: &mut dyn FnMut(Vec<RemoteItem>) -> Result<()>) -> Result<()> {
         let fields = format!("nextPageToken,files({FILE_FIELDS})");
         let mut page: Option<String> = None;
         loop {
@@ -246,7 +251,7 @@ impl Backend for GDrive {
         }
     }
 
-    fn changes(&mut self, cursor: &str) -> Result<(Vec<Change>, String)> {
+    fn changes(&self, cursor: &str) -> Result<(Vec<Change>, String)> {
         let fields = format!(
             "nextPageToken,newStartPageToken,changes(changeType,removed,fileId,file({FILE_FIELDS}))"
         );
@@ -272,6 +277,60 @@ impl Backend for GDrive {
                 None => bail!("Drive changes: answer without a next page or a new start token"),
             }
         }
+    }
+
+    fn download(&self, id: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let mut wait = Duration::from_millis(500);
+        for attempt in 0..6 {
+            let token = self.token()?;
+            let mut resp = self
+                .http
+                .get(format!("{API}/files/{id}"))
+                .query("alt", "media")
+                .header("Authorization", format!("Bearer {token}"))
+                .header("Range", format!("bytes={}-{}", offset, offset + len - 1))
+                .call()?;
+            let status = resp.status().as_u16();
+            match status {
+                200 | 206 => {
+                    let limit = if status == 206 { len + 1 } else { u64::MAX };
+                    let mut data = Vec::with_capacity(len as usize);
+                    std::io::Read::read_to_end(
+                        &mut resp.body_mut().with_config().limit(limit).reader(),
+                        &mut data,
+                    )?;
+                    if status == 200 {
+                        // Range ignored: the whole file came back.
+                        let start = (offset as usize).min(data.len());
+                        let end = (start + len as usize).min(data.len());
+                        data = data[start..end].to_vec();
+                    }
+                    return Ok(data);
+                }
+                416 => return Ok(Vec::new()),
+                401 if attempt == 0 => self.forget_token(),
+                403 | 429 | 500..=599 => {
+                    let body = resp.body_mut().read_to_string().unwrap_or_default();
+                    if status == 403 && !body.contains("ateLimitExceeded") {
+                        bail!("Drive download {id}: HTTP 403: {body}");
+                    }
+                    std::thread::sleep(wait);
+                    wait *= 2;
+                }
+                _ => {
+                    let body = resp.body_mut().read_to_string().unwrap_or_default();
+                    bail!("Drive download {id}: HTTP {status}: {body}");
+                }
+            }
+        }
+        bail!("Drive download {id}: gave up after several retries")
+    }
+
+    fn web_link(&self, item: &RemoteItem) -> String {
+        format!("https://drive.google.com/open?id={}", item.id)
     }
 }
 
