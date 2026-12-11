@@ -34,8 +34,17 @@ CREATE TABLE IF NOT EXISTS items(
     mtime  TEXT,
     md5    TEXT,
     mime   TEXT NOT NULL,
-    -- online | cached | pinned | uploading | conflict
+    -- 'local': exists only on this computer (temporary and lock files)
     state  TEXT NOT NULL DEFAULT 'online'
+);
+-- Files changed here that still have to go to the cloud. `base` is the cloud
+-- version the change started from (to spot changes made on both sides).
+DROP TABLE IF EXISTS hidden;
+CREATE TABLE IF NOT EXISTS uploads(
+    id       TEXT PRIMARY KEY,
+    base     TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_try INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS items_parent ON items(parent, name);
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -110,7 +119,8 @@ impl Db {
     }
 
     pub fn clear_items(&self) -> Result<()> {
-        self.conn.execute("DELETE FROM items", [])?;
+        self.conn
+            .execute("DELETE FROM items WHERE state != 'local'", [])?;
         Ok(())
     }
 
@@ -251,6 +261,150 @@ impl Db {
         Ok(Some(current))
     }
 
+    /// A file or folder that exists only on this computer.
+    pub fn insert_local(&self, parent: &str, name: &str, is_dir: bool) -> Result<String> {
+        let mut rnd = [0u8; 8];
+        std::io::Read::read_exact(&mut std::fs::File::open("/dev/urandom")?, &mut rnd)?;
+        let id = format!(
+            "local:{}",
+            rnd.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        );
+        self.conn.execute(
+            "INSERT INTO items(id, parent, name, is_dir, size, mime, state)
+             VALUES (?1, ?2, ?3, ?4, 0, 'application/octet-stream', 'local')",
+            params![id, parent, name, is_dir],
+        )?;
+        Ok(id)
+    }
+
+    pub fn is_local(&self, id: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT state = 'local' FROM items WHERE id = ?1",
+                [id],
+                |r| r.get::<_, bool>(0),
+            )
+            .optional()?
+            .unwrap_or(false))
+    }
+
+    /// Renames or moves an item here (local-only items, or the cloud's answer
+    /// arriving later).
+    pub fn move_item(&self, id: &str, parent: &str, name: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE items SET parent = ?2, name = ?3 WHERE id = ?1",
+            params![id, parent, name],
+        )?;
+        Ok(())
+    }
+
+    /// A local item now exists in the cloud under another id.
+    pub fn replace_id(&self, old: &str, new: &RemoteItem) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM items WHERE id = ?1", [old])?;
+        self.conn.execute(
+            "UPDATE uploads SET id = ?2 WHERE id = ?1",
+            params![old, new.id],
+        )?;
+        self.upsert(new)
+    }
+
+    /// Asks for an upload; keeps the oldest base if one is already waiting.
+    pub fn queue_upload(&self, id: &str, base: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO uploads(id, base) VALUES (?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET next_try = 0",
+            params![id, base],
+        )?;
+        Ok(())
+    }
+
+    /// The next upload due at `now`: (id, base, attempts).
+    pub fn next_upload(&self, now: u64, skip: &[String]) -> Result<Option<(String, String, u32)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, base, attempts FROM uploads WHERE next_try <= ?1 ORDER BY next_try, id",
+        )?;
+        let rows = stmt.query_map([now as i64], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, u32>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let row = row?;
+            if !skip.contains(&row.0) {
+                return Ok(Some(row));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The cloud version a queued change started from.
+    pub fn queued_base(&self, id: &str) -> Result<Option<String>> {
+        use rusqlite::OptionalExtension;
+        Ok(self
+            .conn
+            .query_row("SELECT base FROM uploads WHERE id = ?1", [id], |r| r.get(0))
+            .optional()?)
+    }
+
+    pub fn upload_done(&self, id: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM uploads WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    pub fn upload_failed(&self, id: &str, next_try: u64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE uploads SET attempts = attempts + 1, next_try = ?2 WHERE id = ?1",
+            params![id, next_try as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Ids of the files at or under `id` (for "free up space" on a folder).
+    pub fn files_under(&self, id: &str) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "WITH RECURSIVE sub(id) AS (
+                 SELECT ?1 UNION ALL SELECT items.id FROM items JOIN sub ON items.parent = sub.id
+             )
+             SELECT id FROM items WHERE id IN sub AND is_dir = 0",
+        )?;
+        let ids = stmt
+            .query_map([id], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        Ok(ids)
+    }
+
+    /// Every cloud file reachable from the root (for "download
+    /// everything").
+    pub fn all_files(&self) -> Result<Vec<RemoteItem>> {
+        let root = self.meta(crate::sync::ROOT)?.unwrap_or_default();
+        let mut stmt = self.conn.prepare(
+            "WITH RECURSIVE sub(id) AS (
+                 SELECT id FROM items WHERE parent = ?1
+                 UNION ALL SELECT items.id FROM items JOIN sub ON items.parent = sub.id
+             )
+             SELECT id FROM items WHERE id IN sub AND is_dir = 0 AND state != 'local'",
+        )?;
+        let ids: Vec<String> = stmt
+            .query_map([root], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        Ok(ids
+            .iter()
+            .filter_map(|id| self.get(id).ok().flatten())
+            .collect())
+    }
+
+    pub fn pending_uploads(&self) -> Result<u64> {
+        Ok(self
+            .conn
+            .query_row("SELECT COUNT(*) FROM uploads", [], |r| r.get::<_, i64>(0))?
+            as u64)
+    }
+
     /// Items reachable from `root`: (folders, files, bytes).
     pub fn totals(&self, root: &str) -> Result<(u64, u64, u64)> {
         Ok(self.conn.query_row(
@@ -299,6 +453,30 @@ pub mod tests {
             },
             trashed: false,
         }
+    }
+
+    #[test]
+    fn freeing_a_folder_reaches_every_file() {
+        let db = Db::open_in_memory().unwrap();
+        db.upsert(&item("d", "r", "Docs", true)).unwrap();
+        db.upsert(&item("e", "d", "Old", true)).unwrap();
+        db.upsert(&item("a", "d", "a.txt", false)).unwrap();
+        db.upsert(&item("b", "e", "b.txt", false)).unwrap();
+        db.upsert(&item("c", "r", "c.txt", false)).unwrap();
+        let mut ids = db.files_under("d").unwrap();
+        ids.sort();
+        assert_eq!(ids, ["a", "b"]);
+        assert_eq!(db.files_under("c").unwrap(), ["c"]);
+    }
+
+    #[test]
+    fn queued_change_keeps_its_base() {
+        let db = Db::open_in_memory().unwrap();
+        assert_eq!(db.queued_base("a").unwrap(), None);
+        db.queue_upload("a", "v1").unwrap();
+        assert_eq!(db.queued_base("a").unwrap().as_deref(), Some("v1"));
+        db.upload_done("a").unwrap();
+        assert_eq!(db.queued_base("a").unwrap(), None);
     }
 
     #[test]

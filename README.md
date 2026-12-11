@@ -9,15 +9,17 @@ folder (`~/Clouds/Google Drive`, `~/Clouds/MEGA`…). Focused on KDE Plasma.
 
 ## Status
 
-Early work. Stages **E0** and **E1** are in: sign-in through the browser, a local copy of the
-Drive tree (SQLite) kept up to date with the Drive change feed, and a read-only folder per account
-(FUSE) whose files are downloaded in 4 MB chunks as programs read them. Writing comes in E2.
+Early work. Stages **E0** to **E2** are in: a setup window that signs in through the browser,
+a local copy of the Drive tree (SQLite) kept up to date with the Drive change feed, and a folder
+per account (FUSE) whose files are downloaded in 4 MB chunks as programs read them. Files can be
+created, edited, moved and deleted there; changes go up through a queue that survives being
+offline and keeps both versions when a file changed in the cloud too.
 
 | Stage | What | State |
 | --- | --- | --- |
 | E0 | Sign-in, several accounts, listing and change feed, CLI | done |
 | E1 | Read-only FUSE folder, files downloaded on open, cache, Dolphin Places | done |
-| E2 | Writing: create, edit, rename, move, delete (to the cloud's trash), upload queue | |
+| E2 | Writing, upload queue, conflict copies, setup window, download and delete modes | done |
 | E3 | File states, "Keep on this device" / "Free up space" in Dolphin, tray icon | |
 | E4 | Dolphin overlay icons, settings window, Google Docs as links | |
 | E5 | More clouds through rclone (MEGA, OneDrive, Dropbox…), mirrored folders, AUR | |
@@ -27,20 +29,37 @@ Drive tree (SQLite) kept up to date with the Drive change feed, and a read-only 
 - A user service in Rust keeps each account's tree in SQLite. Listings are answered from there,
   so the file manager never waits for the network; only file contents are fetched, on demand.
 - Each account is mounted with FUSE, so the folder works in every program, not only in Dolphin.
-- Deleting in the folder sends the file to the cloud's trash. "Free up space" deletes only the
-  local copy.
+- Each account chooses, in the setup window:
+  - **Downloads**: on demand (a file comes down when opened) or everything kept on this computer.
+  - **Deleting**: in the cloud too (to the cloud's trash), or only here: the local copy goes and
+    the file stays in the folder as "online only", since the folder shows what is in the cloud.
+    A file that was never downloaded only exists in the cloud, so in the first mode deleting it
+    deletes it there.
+- Dolphin's "Move to Trash" follows the same choice; the trash folder inside the cloud folder
+  stays on this computer.
+- Temporary and lock files (`.~lock.*#`, `~$*`, `*.swp`, `*.part`…) stay on this computer.
 - Providers implement one `Backend` trait (`src/backend`). Google Drive is native; other clouds
   will go through `rclone rcd`, without the user having to configure rclone.
 
-## Try it
+## Install
 
 ```sh
-cargo build --release
-./target/release/rust_cloud account add gdrive   # opens the browser to sign in
-./target/release/rust_cloud ls "Google Drive" -l
-./target/release/rust_cloud status
-./target/release/rust_cloud daemon               # mount ~/Clouds/<name> and keep it in sync
-./target/release/rust_cloud service install      # or run it in the background at login
+./install.sh
+```
+
+Builds the program (needs `rust` and `fuse3`), installs it in `~/.local/bin` with a
+**rust_cloud** entry in the application menu, and opens the setup window. There you connect an
+account, choose its folder (type a path or **Browse…**), the download and delete modes, and the
+background service is set up to start with the session. Nothing else to run. On Arch,
+`packaging/arch/PKGBUILD` builds a package.
+
+The same from a terminal:
+
+```sh
+rust_cloud account add gdrive --folder ~/Drive --download on-demand --delete cloud
+rust_cloud account set "Google Drive" --delete here
+rust_cloud status
+rust_cloud ls "Google Drive" -l
 ```
 
 Without a cloud account, a local folder can play the cloud:

@@ -3,11 +3,19 @@ name = "rust_cloud"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+default = ["gui"]
+# The setup window (connect accounts, choose the folder and the modes).
+gui = ["dep:eframe", "dep:egui"]
+
 [dependencies]
+eframe = { version = "0.37.0", optional = true, default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
+egui = { version = "0.37.0", optional = true, default-features = false }
 anyhow = "1.0.105"
 base64 = "0.23.1"
 clap = { version = "4.6.10", features = ["derive"] }
 fuser = { version = "0.19.0", default-features = false }
+libc = "0.2.191"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"

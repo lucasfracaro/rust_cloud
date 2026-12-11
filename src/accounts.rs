@@ -20,6 +20,22 @@ pub fn provider_label(id: &str) -> Option<&'static str> {
     PROVIDERS.iter().find(|p| p.0 == id).map(|p| p.1)
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum Download {
+    #[default]
+    OnDemand,
+    All,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum Delete {
+    #[default]
+    Cloud,
+    Here,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Account {
     /// Stable id used for the database folder and the keyring entry.
@@ -30,6 +46,14 @@ pub struct Account {
     pub mount: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub email: Option<String>,
+    /// on-demand (default): files are downloaded when opened; all: every file
+    /// is kept on this computer.
+    #[serde(default)]
+    pub download: Download,
+    /// cloud (default): deleting in the folder sends to the cloud's trash;
+    /// here: the item only leaves this computer.
+    #[serde(default)]
+    pub delete: Delete,
     /// `localdir` only: the folder that plays the cloud.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<PathBuf>,
@@ -79,15 +103,7 @@ pub fn clouds_dir() -> PathBuf {
     if let Some(root) = std::env::var_os("RUST_CLOUD_HOME") {
         return PathBuf::from(root).join("Clouds");
     }
-    let lang = ["LC_ALL", "LC_MESSAGES", "LANG"]
-        .iter()
-        .find_map(|v| std::env::var(v).ok().filter(|s| !s.is_empty()))
-        .unwrap_or_default();
-    let dir = if lang.starts_with("pt") {
-        "Nuvens"
-    } else {
-        "Clouds"
-    };
+    let dir = crate::tr("Clouds", "Nuvens");
     PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(dir)
 }
 
@@ -162,6 +178,8 @@ impl Accounts {
             name,
             provider: provider.to_string(),
             email: email.map(str::to_string),
+            download: Download::default(),
+            delete: Delete::default(),
             source: None,
         })
     }

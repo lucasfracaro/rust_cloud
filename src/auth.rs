@@ -177,16 +177,16 @@ const DONE_PAGE: &str = "<!doctype html><meta charset=utf-8><title>rust_cloud</t
 <body style=\"font-family:sans-serif;margin:4em\"><h2>rust_cloud is connected</h2>\
 <p>You can close this tab. / Pode fechar esta aba.</p>";
 
-/// Opens the browser at Google's login and waits for the answer.
-/// Returns the tokens; the refresh token is what must be kept.
-pub fn login(cfg: &ClientConfig) -> Result<TokenResponse> {
+/// Signs in through the browser; `show` gets the sign-in address (shown in
+/// case the browser does not open).
+pub fn login_with(cfg: &ClientConfig, show: impl FnOnce(&str)) -> Result<TokenResponse> {
     let listener = TcpListener::bind("127.0.0.1:0").context("opening the local login port")?;
     let redirect = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
     let (verifier, challenge) = pkce_pair()?;
     let state = random_b64(16)?;
     let url = auth_url(cfg, &redirect, &challenge, &state);
 
-    eprintln!("Opening the browser to sign in to Google. If it does not open, visit:\n\n{url}\n");
+    show(&url);
     let _ = std::process::Command::new("xdg-open")
         .arg(&url)
         .stdout(std::process::Stdio::null())

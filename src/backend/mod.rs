@@ -60,6 +60,22 @@ pub trait Backend: Send + Sync {
     /// Web address of an item, for documents that only exist online
     /// (Google Docs, Sheets…).
     fn web_link(&self, item: &RemoteItem) -> String;
+
+    /// Creates an empty file or a folder.
+    fn create(&self, parent: &str, name: &str, is_dir: bool) -> Result<RemoteItem>;
+    /// Renames and/or moves an item. `parents` is (old parent, new parent).
+    fn update(
+        &self,
+        id: &str,
+        name: Option<&str>,
+        parents: Option<(&str, &str)>,
+    ) -> Result<RemoteItem>;
+    /// Sends an item to the cloud's trash (recoverable).
+    fn trash(&self, id: &str) -> Result<()>;
+    /// Replaces a file's content with the local file at `src`.
+    fn upload(&self, id: &str, src: &std::path::Path) -> Result<RemoteItem>;
+    /// Current metadata of one item; `None` if it no longer exists.
+    fn get(&self, id: &str) -> Result<Option<RemoteItem>>;
 }
 
 /// A document with no file behind it (Google Docs, Sheets, Slides…). It shows

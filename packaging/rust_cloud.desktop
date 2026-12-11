@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=rust_cloud
+GenericName=Cloud folders
+GenericName[pt_BR]=Pastas na nuvem
+Comment=Google Drive and other clouds as folders in Dolphin
+Comment[pt_BR]=Google Drive e outras nuvens como pastas no Dolphin
+Exec=rust_cloud setup
+Icon=folder-cloud
+Terminal=false
+Categories=Network;FileTransfer;Utility;
+Keywords=google;drive;cloud;sync;mega;onedrive;dropbox;nuvem;
+StartupWMClass=rust_cloud

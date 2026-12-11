@@ -10,15 +10,17 @@ Plasma.
 
 ## Estado
 
-Começo. As etapas **E0** e **E1** estão prontas: login pelo navegador, cópia local da árvore
-do Drive (SQLite) atualizada pelas mudanças do Drive, e uma pasta só leitura por conta (FUSE)
-cujos arquivos são baixados em trechos de 4 MB conforme os programas leem. A escrita vem na E2.
+Começo. As etapas **E0** a **E2** estão prontas: uma janela de configuração que faz o login
+pelo navegador, cópia local da árvore do Drive (SQLite) atualizada pelas mudanças do Drive, e uma
+pasta por conta (FUSE) cujos arquivos são baixados em trechos de 4 MB conforme os programas leem.
+Dá para criar, editar, mover e apagar arquivos nela; as mudanças sobem por uma fila que aguenta
+ficar sem internet e guarda as duas versões quando o arquivo também mudou na nuvem.
 
 | Etapa | O quê | Estado |
 | --- | --- | --- |
 | E0 | Login, várias contas, listagem e mudanças, CLI | pronta |
 | E1 | Pasta FUSE só leitura, download ao abrir, cache, Locais do Dolphin | pronta |
-| E2 | Escrita: criar, editar, renomear, mover, apagar (lixeira da nuvem), fila de envio | |
+| E2 | Escrita, fila de envio, cópias de conflito, janela de configuração, modos de download e de exclusão | pronta |
 | E3 | Estados dos arquivos, "Manter neste dispositivo" / "Liberar espaço" no Dolphin, bandeja | |
 | E4 | Ícones de estado no Dolphin, janela de configurações, Google Docs como atalhos | |
 | E5 | Outras nuvens pelo rclone (MEGA, OneDrive, Dropbox…), pastas espelhadas, AUR | |
@@ -29,20 +31,37 @@ cujos arquivos são baixados em trechos de 4 MB conforme os programas leem. A es
   dele, então o gerenciador de arquivos nunca espera a rede; só o conteúdo é baixado, quando
   pedido.
 - Cada conta é montada por FUSE, então a pasta funciona em qualquer programa, não só no Dolphin.
-- Apagar na pasta manda o arquivo para a lixeira da nuvem. "Liberar espaço" apaga só a cópia
-  local.
+- Cada conta escolhe, na janela de configuração:
+  - **Downloads**: sob demanda (o arquivo é baixado ao abrir) ou tudo guardado neste computador.
+  - **Ao apagar**: na nuvem também (vai para a lixeira da nuvem), ou só aqui: a cópia local sai e
+    o arquivo continua na pasta como "só online", porque a pasta mostra o que está na nuvem. Um
+    arquivo que nunca foi baixado só existe na nuvem, então no primeiro modo apagar apaga lá.
+- O "Mover para a lixeira" do Dolphin segue a mesma escolha; a lixeira dentro da pasta da nuvem
+  fica só neste computador.
+- Arquivos temporários e de trava (`.~lock.*#`, `~$*`, `*.swp`, `*.part`…) ficam só neste
+  computador.
 - Os provedores implementam o trait `Backend` (`src/backend`). O Google Drive é nativo; as
   outras nuvens vão pelo `rclone rcd`, sem o usuário precisar configurar o rclone.
 
-## Testar
+## Instalar
 
 ```sh
-cargo build --release
-./target/release/rust_cloud account add gdrive   # abre o navegador para entrar
-./target/release/rust_cloud ls "Google Drive" -l
-./target/release/rust_cloud status
-./target/release/rust_cloud daemon               # monta ~/Nuvens/<nome> e mantém sincronizado
-./target/release/rust_cloud service install      # ou roda em segundo plano no login
+./install.sh
+```
+
+Compila o programa (precisa de `rust` e `fuse3`), instala em `~/.local/bin` com o atalho
+**rust_cloud** no menu de aplicativos e abre a janela de configuração. Nela você conecta a
+conta, escolhe a pasta (digitando o caminho ou em **Procurar…**), os modos de download e de
+exclusão, e o serviço fica configurado para iniciar com a sessão. Nada mais para rodar. No Arch,
+`packaging/arch/PKGBUILD` gera um pacote.
+
+O mesmo pelo terminal:
+
+```sh
+rust_cloud account add gdrive --folder ~/Drive --download on-demand --delete cloud
+rust_cloud account set "Google Drive" --delete here
+rust_cloud status
+rust_cloud ls "Google Drive" -l
 ```
 
 Sem conta de nuvem, uma pasta local pode fazer o papel da nuvem:

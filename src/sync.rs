@@ -116,6 +116,21 @@ mod tests {
         fn web_link(&self, _: &RemoteItem) -> String {
             String::new()
         }
+        fn create(&self, _: &str, _: &str, _: bool) -> Result<RemoteItem> {
+            bail!("not used")
+        }
+        fn update(&self, _: &str, _: Option<&str>, _: Option<(&str, &str)>) -> Result<RemoteItem> {
+            bail!("not used")
+        }
+        fn trash(&self, _: &str) -> Result<()> {
+            bail!("not used")
+        }
+        fn upload(&self, _: &str, _: &std::path::Path) -> Result<RemoteItem> {
+            bail!("not used")
+        }
+        fn get(&self, _: &str) -> Result<Option<RemoteItem>> {
+            Ok(None)
+        }
     }
 
     #[test]

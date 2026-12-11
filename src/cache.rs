@@ -18,11 +18,19 @@ struct FileState {
     version: String,
     size: u64,
     have: Vec<bool>,
+    /// 0 = same as the cloud; otherwise local changes not yet uploaded,
+    /// counted so an upload knows whether the file changed meanwhile.
+    dirty: u64,
 }
 
 impl FileState {
     fn complete(&self) -> bool {
         self.have.iter().all(|h| *h)
+    }
+
+    /// Valid for this remote item: same version, or local changes that win.
+    fn matches(&self, item: &RemoteItem) -> bool {
+        self.dirty > 0 || (self.version == version_of(item) && self.size == item.size.unwrap_or(0))
     }
 }
 
@@ -40,6 +48,8 @@ pub enum Local {
     Online,
     /// Some chunks on disk.
     Partial,
+    /// Changed here, waiting to be uploaded.
+    Pending,
     /// The whole file is on disk.
     Cached,
     /// A download for it is running right now.
@@ -53,6 +63,7 @@ impl Local {
             Local::Partial => "partial",
             Local::Cached => "cached",
             Local::Busy => "downloading",
+            Local::Pending => "pending",
         }
     }
 }
@@ -88,7 +99,7 @@ impl Cache {
         h.iter().take(16).map(|b| format!("{b:02x}")).collect()
     }
 
-    fn data_path(&self, id: &str) -> PathBuf {
+    pub fn data_path(&self, id: &str) -> PathBuf {
         self.dir.join(format!("{}.data", Self::key(id)))
     }
 
@@ -104,7 +115,7 @@ impl Cache {
             .clone()
     }
 
-    /// `.map`: version, size, chunk flags ("0101…"), id.
+    /// `.map`: version, size, chunk flags ("0101…"), id, dirty counter.
     fn load(&self, id: &str) -> Option<FileState> {
         let text = std::fs::read_to_string(self.map_path(id)).ok()?;
         let mut lines = text.lines();
@@ -116,6 +127,8 @@ impl Cache {
             .bytes()
             .map(|b| b == b'1')
             .collect();
+        let _id = lines.next();
+        let dirty = lines.next().and_then(|d| d.parse().ok()).unwrap_or(0);
         if have.len() != chunks(size) || !self.data_path(id).exists() {
             return None;
         }
@@ -123,6 +136,7 @@ impl Cache {
             version,
             size,
             have,
+            dirty,
         })
     }
 
@@ -131,7 +145,10 @@ impl Cache {
         let tmp = self.map_path(id).with_extension("map.tmp");
         std::fs::write(
             &tmp,
-            format!("{}\n{}\n{}\n{}\n", st.version, st.size, flags, id),
+            format!(
+                "{}\n{}\n{}\n{}\n{}\n",
+                st.version, st.size, flags, id, st.dirty
+            ),
         )?;
         std::fs::rename(tmp, self.map_path(id))?;
         Ok(())
@@ -145,10 +162,7 @@ impl Cache {
     ) -> Result<&'a mut FileState> {
         let version = version_of(item);
         let size = item.size.unwrap_or(0);
-        if st
-            .as_ref()
-            .is_none_or(|s| s.version != version || s.size != size)
-        {
+        if st.as_ref().is_none_or(|s| !s.matches(item)) {
             let f = std::fs::OpenOptions::new()
                 .create(true)
                 .write(true)
@@ -159,6 +173,7 @@ impl Cache {
                 version,
                 size,
                 have: vec![false; chunks(size)],
+                dirty: 0,
             };
             self.save(&item.id, &new)?;
             *st = Some(new);
@@ -190,7 +205,7 @@ impl Cache {
         let slot = self.slot(&item.id);
         let st = slot.try_lock().ok()?;
         let st = st.as_ref()?;
-        if st.version != version_of(item) || st.size != item.size.unwrap_or(0) {
+        if !st.matches(item) {
             return None;
         }
         let (first, last) = ((start / CHUNK) as usize, ((end - 1) / CHUNK) as usize);
@@ -252,7 +267,8 @@ impl Cache {
             return Local::Busy;
         };
         match st.as_ref() {
-            Some(s) if s.version == version_of(item) && s.size == item.size.unwrap_or(0) => {
+            Some(s) if s.dirty > 0 => Local::Pending,
+            Some(s) if s.matches(item) => {
                 if s.complete() {
                     Local::Cached
                 } else if s.have.iter().any(|h| *h) {
@@ -265,8 +281,159 @@ impl Cache {
         }
     }
 
-    /// Deletes the local copy of a file ("free up space", stage E3).
-    #[allow(dead_code)]
+    /// Size of the local copy when it has changes not yet uploaded.
+    pub fn local_size(&self, id: &str) -> Option<u64> {
+        let slot = self.slot(id);
+        let st = slot.try_lock().ok()?;
+        st.as_ref().filter(|s| s.dirty > 0).map(|s| s.size)
+    }
+
+    /// Downloads whatever is missing, so the file can be changed in place.
+    pub fn ensure_full(&self, item: &RemoteItem, backend: &dyn Backend) -> Result<()> {
+        let size = item.size.unwrap_or(0);
+        if size == 0 {
+            let slot = self.slot(&item.id);
+            let mut guard = slot.lock().unwrap();
+            self.fresh(item, &mut guard)?;
+            return Ok(());
+        }
+        let mut offset = 0;
+        while offset < size {
+            let step = (CHUNK * 4).min(size - offset);
+            self.read(item, offset, step as u32, backend)?;
+            offset += step;
+        }
+        Ok(())
+    }
+
+    fn change<T>(&self, id: &str, f: impl FnOnce(&mut FileState) -> Result<T>) -> Result<T> {
+        let slot = self.slot(id);
+        let mut guard = slot.lock().unwrap();
+        let st = guard
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("{id}: no local copy to change"))?;
+        let out = f(st)?;
+        self.save(id, st)?;
+        Ok(out)
+    }
+
+    /// A new, empty local file (just created, or local-only).
+    pub fn create_empty(&self, id: &str) -> Result<()> {
+        let slot = self.slot(id);
+        let mut guard = slot.lock().unwrap();
+        std::fs::File::create(self.data_path(id))?;
+        let st = FileState {
+            version: "local".into(),
+            size: 0,
+            have: Vec::new(),
+            dirty: 1,
+        };
+        self.save(id, &st)?;
+        *guard = Some(st);
+        Ok(())
+    }
+
+    /// Writes into a file that is entirely on disk.
+    pub fn write(&self, id: &str, offset: u64, data: &[u8]) -> Result<()> {
+        let path = self.data_path(id);
+        self.change(id, |st| {
+            if !st.complete() {
+                bail!("{id}: write to a file that is not fully downloaded");
+            }
+            let f = std::fs::OpenOptions::new().write(true).open(&path)?;
+            f.write_all_at(data, offset)?;
+            st.size = st.size.max(offset + data.len() as u64);
+            st.have = vec![true; chunks(st.size)];
+            st.dirty += 1;
+            Ok(())
+        })
+    }
+
+    pub fn truncate(&self, id: &str, size: u64) -> Result<()> {
+        let path = self.data_path(id);
+        self.change(id, |st| {
+            if size > 0 && !st.complete() {
+                bail!("{id}: truncate of a file that is not fully downloaded");
+            }
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)?
+                .set_len(size)?;
+            st.size = size;
+            st.have = vec![true; chunks(size)];
+            st.dirty += 1;
+            Ok(())
+        })
+    }
+
+    /// The dirty counter (0 = nothing to upload).
+    pub fn dirty(&self, id: &str) -> u64 {
+        let slot = self.slot(id);
+        let st = slot.lock().unwrap();
+        st.as_ref().map(|s| s.dirty).unwrap_or(0)
+    }
+
+    /// After an upload: clean, at the cloud's new version, unless the file was
+    /// changed again since `seen` (then it stays dirty for the next upload).
+    pub fn mark_uploaded(&self, id: &str, seen: u64, uploaded: &RemoteItem) -> Result<bool> {
+        self.change(id, |st| {
+            if st.dirty != seen {
+                return Ok(false);
+            }
+            st.dirty = 0;
+            st.version = version_of(uploaded);
+            Ok(true)
+        })
+    }
+
+    /// Moves a local copy to another id (a local file that now exists in the cloud).
+    pub fn rename_id(&self, old: &str, new: &str) -> Result<()> {
+        let old_slot = self.slot(old);
+        let new_slot = self.slot(new);
+        let mut from = old_slot.lock().unwrap();
+        let mut to = new_slot.lock().unwrap();
+        if let Some(st) = from.take() {
+            std::fs::rename(self.data_path(old), self.data_path(new))?;
+            let _ = std::fs::remove_file(self.map_path(old));
+            self.save(new, &st)?;
+            *to = Some(st);
+        }
+        Ok(())
+    }
+
+    /// Gives `dst` the content of `src` as a local change (saving over a file).
+    pub fn copy_content(&self, src: &str, dst: &str) -> Result<()> {
+        let src_slot = self.slot(src);
+        let from = src_slot.lock().unwrap();
+        let st = from
+            .as_ref()
+            .filter(|s| s.complete())
+            .ok_or_else(|| anyhow::anyhow!("{src}: not fully on disk"))?
+            .clone();
+        drop(from);
+        let dst_slot = self.slot(dst);
+        let mut to = dst_slot.lock().unwrap();
+        // Copy aside and rename, so an upload reading `dst` never sees it half
+        // written.
+        let tmp = self.data_path(dst).with_extension("copy");
+        std::fs::copy(self.data_path(src), &tmp)?;
+        std::fs::rename(&tmp, self.data_path(dst))?;
+        let dirty = to.as_ref().map(|s| s.dirty).unwrap_or(0) + st.dirty.max(1);
+        let new = FileState {
+            version: to
+                .as_ref()
+                .map(|s| s.version.clone())
+                .unwrap_or_else(|| "local".into()),
+            size: st.size,
+            have: vec![true; chunks(st.size)],
+            dirty,
+        };
+        self.save(dst, &new)?;
+        *to = Some(new);
+        Ok(())
+    }
+
+    /// Deletes the local copy of a file ("free up space").
     pub fn free(&self, id: &str) -> Result<()> {
         let slot = self.slot(id);
         let mut st = slot.lock().unwrap();
@@ -325,6 +492,9 @@ impl Cache {
             let Ok(mut st) = slot.try_lock() else {
                 continue;
             };
+            if st.as_ref().is_some_and(|s| s.dirty > 0) {
+                continue; // changes not uploaded yet
+            }
             let bytes = std::fs::metadata(self.data_path(&id))
                 .map(|m| m.blocks() * 512)
                 .unwrap_or(0);

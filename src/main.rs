@@ -8,17 +8,34 @@ mod daemon;
 mod db;
 mod desktop;
 mod fs;
+#[cfg(feature = "gui")]
+mod gui;
 mod paths;
 mod secrets;
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+mod setup;
 mod sync;
 
-use accounts::{Account, Accounts};
+use accounts::{Account, Accounts, Delete, Download};
 use anyhow::{Context, Result, bail};
 use backend::Backend;
 use clap::{Parser, Subcommand};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+
+/// Portuguese when the system speaks it, English otherwise.
+pub fn is_pt() -> bool {
+    ["LC_ALL", "LC_MESSAGES", "LANG"]
+        .iter()
+        .find_map(|v| std::env::var(v).ok().filter(|s| !s.is_empty()))
+        .is_some_and(|l| l.starts_with("pt"))
+}
+
+/// The text in the user's language.
+pub fn tr<'a>(en: &'a str, pt: &'a str) -> &'a str {
+    if is_pt() { pt } else { en }
+}
 
 #[derive(Parser)]
 #[command(
@@ -27,8 +44,9 @@ use std::time::Duration;
     about = "Your clouds as folders on the Linux desktop"
 )]
 struct Cli {
+    /// Without a command: opens the setup window.
     #[command(subcommand)]
-    cmd: Cmd,
+    cmd: Option<Cmd>,
 }
 
 #[derive(Subcommand)]
@@ -63,6 +81,8 @@ enum Cmd {
     /// The background service (systemd user unit).
     #[command(subcommand)]
     Service(ServiceCmd),
+    /// Opens the setup window.
+    Setup,
 }
 
 #[derive(Subcommand)]
@@ -86,8 +106,29 @@ enum AccountCmd {
         /// localdir only: the folder that plays the cloud.
         #[arg(long)]
         path: Option<std::path::PathBuf>,
+        /// Where the files show up; default: ~/Clouds/NAME (~/Nuvens/NAME in Portuguese).
+        #[arg(long)]
+        folder: Option<std::path::PathBuf>,
+        /// Bring files when opened (on-demand) or keep everything here (all).
+        #[arg(long, value_enum, default_value_t)]
+        download: Download,
+        /// Deleting in the folder deletes in the cloud too (cloud), or only
+        /// frees the space here and keeps the file in the cloud (here).
+        #[arg(long, value_enum, default_value_t)]
+        delete: Delete,
     },
     List,
+    /// Change how an account works.
+    Set {
+        account: String,
+        #[arg(long, value_enum)]
+        download: Option<Download>,
+        #[arg(long, value_enum)]
+        delete: Option<Delete>,
+        /// Move the folder where the files show up.
+        #[arg(long)]
+        folder: Option<std::path::PathBuf>,
+    },
     /// Disconnect an account and delete its local data.
     Remove {
         account: String,
@@ -147,20 +188,33 @@ fn sync_one(acc: &Account) -> Result<()> {
     Ok(())
 }
 
-fn add_localdir(name: Option<String>, path: Option<std::path::PathBuf>) -> Result<()> {
+struct AddOpts {
+    folder: Option<std::path::PathBuf>,
+    download: Download,
+    delete: Delete,
+}
+
+fn add_localdir(name: Option<String>, path: Option<std::path::PathBuf>, o: AddOpts) -> Result<()> {
     let mut accs = Accounts::load()?;
     let path = std::fs::canonicalize(path.context("localdir needs --path FOLDER")?)?;
     let mut acc = accs.new_account("localdir", name.as_deref(), None)?;
     acc.source = Some(path.clone());
     acc.email = Some(path.display().to_string());
+    acc.download = o.download;
+    acc.delete = o.delete;
+    if let Some(f) = o.folder {
+        if let Some(p) = setup::folder_problem(&f, None) {
+            bail!("{p}");
+        }
+        acc.mount = f;
+    }
     accs.list.push(acc.clone());
     accs.save()?;
     println!("Added \"{}\" ({}).", acc.name, acc.mount.display());
     Ok(())
 }
 
-fn add(provider: &str, name: Option<String>) -> Result<()> {
-    let mut accs = Accounts::load()?;
+fn add(provider: &str, name: Option<String>, o: AddOpts) -> Result<()> {
     if accounts::provider_label(provider).is_none() {
         let known: Vec<_> = accounts::PROVIDERS.iter().map(|p| p.0).collect();
         bail!("unknown provider {provider}; known: {}", known.join(", "));
@@ -168,52 +222,78 @@ fn add(provider: &str, name: Option<String>) -> Result<()> {
     if provider != "gdrive" {
         bail!("{provider} comes in a later stage (through rclone)");
     }
-    let cfg = auth::ClientConfig::load()?;
-    let tokens = auth::login(&cfg)?;
-    let refresh = tokens.refresh_token.clone().unwrap();
-    let b = backend::gdrive::GDrive::new(cfg, refresh.clone());
-    let info = b.account()?;
-    if let Some(existing) = accs
-        .list
-        .iter()
-        .find(|a| a.provider == provider && a.email.as_deref() == Some(info.email.as_str()))
-    {
-        secrets::store(&existing.secret_key(), &refresh)?;
+    let signed = setup::sign_in_google(|url| {
+        eprintln!(
+            "Opening the browser to sign in to Google. If it does not open, visit:\n\n{url}\n"
+        )
+    })?;
+    if let Some(existing) = setup::existing(provider, &signed.email)? {
+        setup::save_google(
+            signed,
+            &existing.name,
+            existing.mount.clone(),
+            existing.download,
+            existing.delete,
+        )?;
         println!("{} was already connected; sign-in renewed.", existing.name);
         return Ok(());
     }
-    let acc = accs.new_account(provider, name.as_deref(), Some(&info.email))?;
-    secrets::store(&acc.secret_key(), &refresh)?;
-    accs.list.push(acc.clone());
-    accs.save()?;
+    let accs = Accounts::load()?;
+    let draft = accs.new_account(provider, name.as_deref(), Some(&signed.email))?;
+    let mount = o.folder.unwrap_or(draft.mount);
+    let email = signed.email.clone();
+    let acc = setup::save_google(signed, &draft.name, mount, o.download, o.delete)?;
     println!(
-        "Connected {} as \"{}\" ({}).",
-        info.email,
+        "Connected {email} as \"{}\" ({}).",
         acc.name,
         acc.mount.display()
     );
-    let db = db::Db::open(&acc.db_path())?;
-    let r = sync::sync(&db, &b)?;
-    println!("Listed {} items.", r.items);
+    let _ = setup::apply_service();
+    Ok(())
+}
+
+fn set(
+    key: &str,
+    download: Option<Download>,
+    delete: Option<Delete>,
+    folder: Option<std::path::PathBuf>,
+) -> Result<()> {
+    let mut acc = Accounts::load()?
+        .find(key)
+        .cloned()
+        .with_context(|| format!("no account {key}"))?;
+    if let Some(d) = download {
+        acc.download = d;
+    }
+    if let Some(d) = delete {
+        acc.delete = d;
+    }
+    if let Some(f) = folder {
+        acc.mount = f;
+    }
+    setup::update(&acc)?;
+    println!(
+        "{}: download {:?}, delete {:?}, folder {}",
+        acc.name,
+        acc.download,
+        acc.delete,
+        acc.mount.display()
+    );
+    if desktop::unit_path().exists() {
+        setup::apply_service()?;
+    }
     Ok(())
 }
 
 fn remove(key: &str) -> Result<()> {
-    let mut accs = Accounts::load()?;
-    let acc = accs
+    let acc = Accounts::load()?
         .find(key)
         .cloned()
         .with_context(|| format!("no account {key}"))?;
-    if let Ok(Some(token)) = secrets::lookup(&acc.secret_key()) {
-        let _ = auth::revoke(&token);
+    setup::remove(&acc)?;
+    if desktop::unit_path().exists() {
+        let _ = setup::apply_service();
     }
-    secrets::clear(&acc.secret_key())?;
-    if let Some(dir) = acc.db_path().parent() {
-        let _ = std::fs::remove_dir_all(dir);
-    }
-    accs.list.retain(|a| a.id != acc.id);
-    accs.save()?;
-    let _ = desktop::remove_place(&acc);
     println!("Disconnected {}.", acc.name);
     Ok(())
 }
@@ -284,6 +364,15 @@ fn status() -> Result<()> {
             a.email.as_deref().unwrap_or("-")
         );
         println!("  folder: {}", a.mount.display());
+        let download = match a.download {
+            Download::OnDemand => "when opened",
+            Download::All => "everything kept here",
+        };
+        let delete = match a.delete {
+            Delete::Cloud => "in the cloud too",
+            Delete::Here => "only frees space here",
+        };
+        println!("  download: {download}; deleting: {delete}");
         let db = db::Db::open(&a.db_path())?;
         match db.meta(sync::ROOT)? {
             Some(root) => {
@@ -291,6 +380,10 @@ fn status() -> Result<()> {
                 println!("  {files} files, {dirs} folders, {}", human(bytes));
             }
             None => println!("  never synced"),
+        }
+        let pending = db.pending_uploads()?;
+        if pending > 0 {
+            println!("  {pending} changes waiting to be sent");
         }
         if let Some(t) = db
             .meta(sync::LAST_SYNC)?
@@ -303,18 +396,36 @@ fn status() -> Result<()> {
 }
 
 fn main() -> Result<()> {
-    match Cli::parse().cmd {
+    let Some(cmd) = Cli::parse().cmd else {
+        return open_window();
+    };
+    match cmd {
         Cmd::Account(AccountCmd::Add {
             provider,
             name,
             path,
+            folder,
+            download,
+            delete,
         }) => {
+            let o = AddOpts {
+                folder,
+                download,
+                delete,
+            };
             if provider == "localdir" {
-                add_localdir(name, path)
+                add_localdir(name, path, o)
             } else {
-                add(&provider, name)
+                add(&provider, name, o)
             }
         }
+        Cmd::Account(AccountCmd::Set {
+            account,
+            download,
+            delete,
+            folder,
+        }) => set(&account, download, delete, folder),
+        Cmd::Setup => open_window(),
         Cmd::Account(AccountCmd::List) => {
             for a in Accounts::load()?.list {
                 println!(
@@ -364,8 +475,19 @@ fn main() -> Result<()> {
         Cmd::Ls { path, long } => ls(path, long),
         Cmd::Status => status(),
         Cmd::Daemon { account, interval } => run_daemon(account, interval),
-        Cmd::Service(ServiceCmd::Install) => service_install(),
-        Cmd::Service(ServiceCmd::Uninstall) => service_uninstall(),
+        Cmd::Service(ServiceCmd::Install) => {
+            setup::apply_service()?;
+            println!(
+                "Service installed and running ({}).",
+                desktop::unit_path().display()
+            );
+            Ok(())
+        }
+        Cmd::Service(ServiceCmd::Uninstall) => {
+            setup::remove_service()?;
+            println!("Service removed.");
+            Ok(())
+        }
     }
 }
 
@@ -382,10 +504,10 @@ fn run_daemon(only: Option<String>, interval: u64) -> Result<()> {
     if list.is_empty() {
         bail!("no clouds connected; run: rust_cloud account add gdrive");
     }
-    if let Some(parent) = list[0].mount.parent() {
+    for acc in &list {
         // Baloo only accepts folders that exist.
-        let _ = std::fs::create_dir_all(parent);
-        desktop::exclude_from_indexer(parent);
+        let _ = std::fs::create_dir_all(&acc.mount);
+        desktop::exclude_from_indexer(&acc.mount);
     }
     let stop = Arc::new(AtomicBool::new(false));
     let mut mounted = Vec::new();
@@ -416,34 +538,12 @@ fn run_daemon(only: Option<String>, interval: u64) -> Result<()> {
     Ok(())
 }
 
-fn systemctl(args: &[&str]) -> Result<()> {
-    let status = std::process::Command::new("systemctl")
-        .arg("--user")
-        .args(args)
-        .status()?;
-    if !status.success() {
-        bail!("systemctl --user {} failed", args.join(" "));
-    }
-    Ok(())
+#[cfg(feature = "gui")]
+fn open_window() -> Result<()> {
+    gui::run()
 }
 
-fn service_install() -> Result<()> {
-    let exe = std::env::current_exe()?;
-    let path = desktop::unit_path();
-    std::fs::create_dir_all(path.parent().unwrap())?;
-    std::fs::write(&path, desktop::unit_text(&exe))?;
-    systemctl(&["daemon-reload"])?;
-    systemctl(&["enable", "--now", "rust_cloud.service"])?;
-    systemctl(&["restart", "rust_cloud.service"])?;
-    println!("Service installed and running ({}).", path.display());
-    Ok(())
-}
-
-fn service_uninstall() -> Result<()> {
-    let path = desktop::unit_path();
-    let _ = systemctl(&["disable", "--now", "rust_cloud.service"]);
-    let _ = std::fs::remove_file(&path);
-    systemctl(&["daemon-reload"])?;
-    println!("Service removed.");
-    Ok(())
+#[cfg(not(feature = "gui"))]
+fn open_window() -> Result<()> {
+    bail!("built without the setup window; see rust_cloud --help")
 }

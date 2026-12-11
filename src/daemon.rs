@@ -1,6 +1,6 @@
 //! Mounts every account and keeps it in sync until stopped.
 
-use crate::accounts::Account;
+use crate::accounts::{Account, Delete, Download};
 use crate::backend::Backend;
 use crate::cache::Cache;
 use crate::db::Db;
@@ -15,10 +15,10 @@ use std::time::Duration;
 
 pub struct Mounted {
     _session: BackgroundSession,
-    sync_thread: Option<std::thread::JoinHandle<()>>,
+    threads: Vec<std::thread::JoinHandle<()>>,
 }
 
-fn is_mounted(path: &Path) -> bool {
+pub fn is_mounted(path: &Path) -> bool {
     let target = path.display().to_string().replace(' ', "\\040");
     std::fs::read_to_string("/proc/self/mounts")
         .map(|m| {
@@ -63,16 +63,32 @@ pub fn mount(
         .account()
         .ok()
         .and_then(|a| Some((a.limit_bytes?, a.used_bytes.unwrap_or(0))));
-    let cache = Arc::new(Cache::new(acc.cache_dir(), crate::cache::DEFAULT_LIMIT)?);
+    let mirror = acc.download == Download::All;
+    // "Download everything" keeps every file: no eviction.
+    let limit = if mirror {
+        u64::MAX
+    } else {
+        crate::cache::DEFAULT_LIMIT
+    };
+    let cache = Arc::new(Cache::new(acc.cache_dir(), limit)?);
     let generation = Arc::new(AtomicU64::new(0));
-    let fs = CloudFs::new(root, db, backend.clone(), cache, generation.clone(), quota);
+    let fs = CloudFs::new(
+        root,
+        db,
+        backend.clone(),
+        cache,
+        generation.clone(),
+        quota,
+        acc.delete == Delete::Here,
+    );
+    let shared = fs.shared();
 
     prepare_mountpoint(&acc.mount)?;
     let mut config = Config::default();
     config.mount_options = vec![
         MountOption::FSName(format!("rust_cloud:{}", acc.name)),
         MountOption::Subtype("rust_cloud".into()),
-        MountOption::RO,
+        MountOption::DefaultPermissions,
         MountOption::NoAtime,
         MountOption::NoDev,
         MountOption::NoSuid,
@@ -81,37 +97,75 @@ pub fn mount(
     let session = fuser::spawn_mount(fs, &acc.mount, &config)
         .with_context(|| format!("mounting {}", acc.mount.display()))?;
 
+    let mut threads = Vec::new();
+
     // Sync loop with its own database connection.
     let sync_db = Db::open(&acc.db_path())?;
     let name = acc.name.clone();
-    let sync_thread = std::thread::spawn(move || {
-        let mut waited = Duration::ZERO;
-        while !stop.load(Ordering::Relaxed) {
+    let (stop1, backend1, generation1) = (stop.clone(), backend.clone(), generation.clone());
+    threads.push(std::thread::spawn(move || {
+        // First check right away: the folder may have been down for a while.
+        let mut waited = interval;
+        while !stop1.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(250));
             waited += Duration::from_millis(250);
             if waited < interval {
                 continue;
             }
             waited = Duration::ZERO;
-            match sync::sync(&sync_db, backend.as_ref()) {
+            match sync::sync(&sync_db, backend1.as_ref()) {
                 Ok(r) if r.items > 0 => {
-                    generation.fetch_add(1, Ordering::Release);
+                    generation1.fetch_add(1, Ordering::Release);
                     eprintln!("{name}: {} changes", r.items);
                 }
                 Ok(_) => {}
                 Err(e) => eprintln!("{name}: sync failed: {e:#}"),
             }
         }
-    });
+    }));
+
+    // Upload queue: sends changed files, retries later when offline.
+    let (stop2, up) = (stop.clone(), shared.clone());
+    threads.push(std::thread::spawn(move || {
+        while !stop2.load(Ordering::Relaxed) {
+            match up.upload_next() {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(e) => eprintln!("upload queue: {e:#}"),
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }));
+
+    // "Download everything": fetch what is missing, again after each change.
+    if mirror {
+        let (stop3, m) = (stop.clone(), shared);
+        let name = acc.name.clone();
+        threads.push(std::thread::spawn(move || {
+            let mut seen = u64::MAX;
+            while !stop3.load(Ordering::Relaxed) {
+                let now = generation.load(Ordering::Acquire);
+                if now != seen {
+                    seen = now;
+                    let n = m.mirror_pass(&stop3);
+                    if n > 0 {
+                        eprintln!("{name}: downloaded {n} files");
+                    }
+                }
+                std::thread::sleep(Duration::from_secs(2));
+            }
+        }));
+    }
+
     Ok(Mounted {
         _session: session,
-        sync_thread: Some(sync_thread),
+        threads,
     })
 }
 
 impl Drop for Mounted {
     fn drop(&mut self) {
-        if let Some(t) = self.sync_thread.take() {
+        for t in self.threads.drain(..) {
             let _ = t.join();
         }
     }

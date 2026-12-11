@@ -2,13 +2,23 @@
 
 use super::{AccountInfo, Backend, Change, RemoteItem};
 use crate::auth::{self, ClientConfig};
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use std::time::Duration;
 
 const API: &str = "https://www.googleapis.com/drive/v3";
 const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
+const UPLOAD_API: &str = "https://www.googleapis.com/upload/drive/v3";
+
+fn with_query(url: &str, query: &[(&str, &str)]) -> String {
+    let mut u = url::Url::parse(url).expect("API URL");
+    if !query.is_empty() {
+        u.query_pairs_mut().extend_pairs(query.iter().copied());
+    }
+    u.to_string()
+}
+
 const FILE_FIELDS: &str = "id,name,mimeType,parents,size,modifiedTime,md5Checksum,trashed";
 
 #[derive(Debug, Deserialize)]
@@ -124,6 +134,70 @@ impl GDrive {
 
     fn forget_token(&self) {
         *self.access.lock().unwrap() = None;
+    }
+
+    /// A request with a JSON body (or none), with the same retries as `get`.
+    /// `Ok(None)` for 404.
+    fn send_json<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        url: &str,
+        query: &[(&str, &str)],
+        body: Option<&serde_json::Value>,
+    ) -> Result<Option<T>> {
+        let mut wait = Duration::from_millis(500);
+        for attempt in 0..6 {
+            let token = self.token()?;
+            let req = ureq::http::Request::builder()
+                .method(method)
+                .uri(with_query(url, query))
+                .header("Authorization", format!("Bearer {token}"))
+                .header("Content-Type", "application/json");
+            let body = body.map(|b| b.to_string()).unwrap_or_default();
+            let mut resp = self.http.run(req.body(body)?)?;
+            let status = resp.status().as_u16();
+            let text = resp.body_mut().read_to_string()?;
+            match status {
+                200..=299 => {
+                    if text.trim().is_empty() {
+                        return Ok(Some(serde_json::from_str("null")?));
+                    }
+                    return Ok(Some(serde_json::from_str(&text)?));
+                }
+                404 => return Ok(None),
+                401 if attempt == 0 => self.forget_token(),
+                403 if text.contains("ateLimitExceeded") => {
+                    std::thread::sleep(wait);
+                    wait *= 2;
+                }
+                429 | 500..=599 => {
+                    std::thread::sleep(wait);
+                    wait *= 2;
+                }
+                _ => bail!("Drive API {method} {url}: HTTP {status}: {text}"),
+            }
+        }
+        bail!("Drive API {method} {url}: gave up after several retries")
+    }
+
+    fn file_call(
+        &self,
+        method: &str,
+        id: &str,
+        query: &[(&str, &str)],
+        body: Option<&serde_json::Value>,
+    ) -> Result<RemoteItem> {
+        let mut q = vec![("fields", FILE_FIELDS)];
+        q.extend_from_slice(query);
+        let url = if id.is_empty() {
+            format!("{API}/files")
+        } else {
+            format!("{API}/files/{id}")
+        };
+        let f: DriveFile = self
+            .send_json(method, &url, &q, body)?
+            .with_context(|| format!("Drive file {id} not found"))?;
+        Ok(f.into())
     }
 
     /// GET with retries: a new token on 401, waits on 429 and 5xx.
@@ -331,6 +405,111 @@ impl Backend for GDrive {
 
     fn web_link(&self, item: &RemoteItem) -> String {
         format!("https://drive.google.com/open?id={}", item.id)
+    }
+
+    fn create(&self, parent: &str, name: &str, is_dir: bool) -> Result<RemoteItem> {
+        let mut body = serde_json::json!({ "name": name, "parents": [parent] });
+        if is_dir {
+            body["mimeType"] = FOLDER_MIME.into();
+        }
+        self.file_call("POST", "", &[], Some(&body))
+    }
+
+    fn update(
+        &self,
+        id: &str,
+        name: Option<&str>,
+        parents: Option<(&str, &str)>,
+    ) -> Result<RemoteItem> {
+        let body = match name {
+            Some(n) => serde_json::json!({ "name": n }),
+            None => serde_json::json!({}),
+        };
+        let mut q = Vec::new();
+        if let Some((old, new)) = parents
+            && old != new
+        {
+            q.push(("removeParents", old));
+            q.push(("addParents", new));
+        }
+        self.file_call("PATCH", id, &q, Some(&body))
+    }
+
+    fn trash(&self, id: &str) -> Result<()> {
+        self.file_call(
+            "PATCH",
+            id,
+            &[],
+            Some(&serde_json::json!({ "trashed": true })),
+        )?;
+        Ok(())
+    }
+
+    fn get(&self, id: &str) -> Result<Option<RemoteItem>> {
+        let q = [("fields", FILE_FIELDS)];
+        let f: Option<DriveFile> = self.send_json("GET", &format!("{API}/files/{id}"), &q, None)?;
+        Ok(f.map(Into::into))
+    }
+
+    /// Resumable upload: one session, the whole file in one PUT.
+    fn upload(&self, id: &str, src: &std::path::Path) -> Result<RemoteItem> {
+        let len = std::fs::metadata(src)?.len();
+        let mut wait = Duration::from_millis(500);
+        for attempt in 0..6 {
+            let token = self.token()?;
+            let start = ureq::http::Request::builder()
+                .method("PATCH")
+                .uri(with_query(
+                    &format!("{UPLOAD_API}/files/{id}"),
+                    &[("uploadType", "resumable"), ("fields", FILE_FIELDS)],
+                ))
+                .header("Authorization", format!("Bearer {token}"))
+                .header("Content-Type", "application/json; charset=UTF-8")
+                .header("X-Upload-Content-Length", len.to_string())
+                .body("{}".to_string())?;
+            let mut resp = self.http.run(start)?;
+            let status = resp.status().as_u16();
+            if status == 401 && attempt == 0 {
+                self.forget_token();
+                continue;
+            }
+            if !(200..300).contains(&status) {
+                let text = resp.body_mut().read_to_string().unwrap_or_default();
+                if status == 429 || status >= 500 {
+                    std::thread::sleep(wait);
+                    wait *= 2;
+                    continue;
+                }
+                bail!("Drive upload {id}: HTTP {status}: {text}");
+            }
+            let session = resp
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok())
+                .context("Drive upload: no session URL")?
+                .to_string();
+            let file = std::fs::File::open(src)?;
+            let put = ureq::http::Request::builder()
+                .method("PUT")
+                .uri(session)
+                .header("Content-Length", len.to_string())
+                .body(file)?;
+            let mut resp = self.http.run(put)?;
+            let status = resp.status().as_u16();
+            let text = resp.body_mut().read_to_string().unwrap_or_default();
+            match status {
+                200 | 201 => {
+                    let f: DriveFile = serde_json::from_str(&text)?;
+                    return Ok(f.into());
+                }
+                429 | 500..=599 => {
+                    std::thread::sleep(wait);
+                    wait *= 2;
+                }
+                _ => bail!("Drive upload {id}: HTTP {status}: {text}"),
+            }
+        }
+        bail!("Drive upload {id}: gave up after several retries")
     }
 }
 

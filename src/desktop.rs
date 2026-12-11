@@ -164,6 +164,8 @@ mod tests {
             provider: "gdrive".into(),
             mount: PathBuf::from("/home/u/Nuvens/Google Drive & Cia"),
             email: None,
+            download: Default::default(),
+            delete: Default::default(),
             source: None,
         };
         assert!(add_place_in(&file, &acc).unwrap());
