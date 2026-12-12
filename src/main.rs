@@ -3,6 +3,7 @@
 mod accounts;
 mod auth;
 mod backend;
+mod backup;
 mod cache;
 mod daemon;
 mod db;
@@ -94,6 +95,43 @@ enum Cmd {
     Free {
         #[arg(required = true)]
         paths: Vec<std::path::PathBuf>,
+    },
+    /// Back up folders of this computer (Documents, Desktop…) to a cloud.
+    #[command(subcommand)]
+    Backup(BackupCmd),
+}
+
+#[derive(Subcommand)]
+enum BackupCmd {
+    /// Folders backed up and where they go.
+    List,
+    /// Back up a folder. It goes to Computers/<this PC>/<folder> in the account.
+    Add {
+        path: std::path::PathBuf,
+        /// Account name or id (default: the only one).
+        #[arg(long)]
+        account: Option<String>,
+        /// sync: deleting on either side deletes on both; here: deleting on
+        /// this computer keeps the cloud copy.
+        #[arg(long, value_enum, default_value_t = backup::Mode::Sync)]
+        mode: backup::Mode,
+    },
+    /// Change a folder's mode.
+    Set {
+        path: std::path::PathBuf,
+        #[arg(long, value_enum)]
+        mode: backup::Mode,
+    },
+    /// Stop backing up a folder (nothing is deleted, here or in the cloud).
+    Remove {
+        path: std::path::PathBuf,
+        #[arg(long)]
+        account: Option<String>,
+    },
+    /// Allow the same folder in more than one cloud (off by default).
+    Redundancy {
+        #[arg(action = clap::ArgAction::Set)]
+        on: bool,
     },
 }
 
@@ -440,6 +478,7 @@ fn main() -> Result<()> {
         Cmd::Setup => open_window(),
         Cmd::Keep { paths } => set_keep(&paths, true),
         Cmd::Free { paths } => set_keep(&paths, false),
+        Cmd::Backup(c) => backup_cmd(c),
         Cmd::Account(AccountCmd::List) => {
             for a in Accounts::load()?.list {
                 println!(
@@ -607,4 +646,87 @@ fn open_window() -> Result<()> {
 #[cfg(not(feature = "gui"))]
 fn open_window() -> Result<()> {
     bail!("built without the setup window; see rust_cloud --help")
+}
+
+fn backup_cmd(c: BackupCmd) -> Result<()> {
+    let accs = Accounts::load()?;
+    let mut all = backup::Backups::load()?;
+    let abs =
+        |p: std::path::PathBuf| -> Result<std::path::PathBuf> { Ok(std::path::absolute(&p)?) };
+    let pick = |key: Option<String>| -> Result<String> {
+        match key {
+            Some(k) => Ok(accs.find(&k).context("no such account")?.id.clone()),
+            None if accs.list.len() == 1 => Ok(accs.list[0].id.clone()),
+            None => bail!("more than one account: choose one with --account"),
+        }
+    };
+    let changed = match c {
+        BackupCmd::List => {
+            if all.list.is_empty() {
+                println!(
+                    "{}",
+                    tr("No folders backed up.", "Nenhuma pasta no backup.")
+                );
+            }
+            for b in &all.list {
+                let acc = accs
+                    .find(&b.account)
+                    .map(|a| a.name.as_str())
+                    .unwrap_or("?");
+                let mode = match b.mode {
+                    backup::Mode::Sync => tr("sync", "sincronizar"),
+                    backup::Mode::Here => tr("delete only here", "apagar só no PC"),
+                };
+                println!("{}  →  {acc}  ({mode})", b.path.display());
+            }
+            false
+        }
+        BackupCmd::Add {
+            path,
+            account,
+            mode,
+        } => {
+            all.add(backup::Backup {
+                path: abs(path)?,
+                account: pick(account)?,
+                mode,
+                remote: None,
+            })?;
+            true
+        }
+        BackupCmd::Set { path, mode } => {
+            let path = abs(path)?;
+            let mut found = false;
+            for b in all.list.iter_mut().filter(|b| b.path == path) {
+                b.mode = mode;
+                found = true;
+            }
+            if !found {
+                bail!("{} is not backed up", path.display());
+            }
+            true
+        }
+        BackupCmd::Remove { path, account } => {
+            let path = abs(path)?;
+            let acc = account.map(|a| pick(Some(a))).transpose()?;
+            let before = all.list.len();
+            all.list
+                .retain(|b| !(b.path == path && acc.as_ref().is_none_or(|a| *a == b.account)));
+            if all.list.len() == before {
+                bail!("{} is not backed up", path.display());
+            }
+            true
+        }
+        BackupCmd::Redundancy { on } => {
+            all.redundancy = on;
+            true
+        }
+    };
+    if changed {
+        all.save()?;
+        if desktop::unit_path().exists() {
+            setup::apply_service()?;
+        }
+    }
+    Ok(())
 }

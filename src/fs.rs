@@ -69,6 +69,16 @@ impl Inodes {
     }
 }
 
+/// Mode of a backup (by its key, the PC folder), if it still exists.
+fn backup_mode(key: &str) -> Option<crate::backup::Mode> {
+    crate::backup::Backups::load()
+        .ok()?
+        .list
+        .into_iter()
+        .find(|b| b.key() == key)
+        .map(|b| b.mode)
+}
+
 /// Temporary and lock files that programs create next to the files they edit.
 /// They stay on this computer and never go to the cloud.
 pub fn local_only(name: &str) -> bool {
@@ -182,7 +192,23 @@ pub struct Shared {
     mount: PathBuf,
     /// Uploads that failed often enough to have told the user.
     told_failing: Mutex<std::collections::HashSet<String>>,
+    /// Last "delete what exists only in the cloud" the user confirmed:
+    /// (backup, when). Deleting a folder deletes file by file; one
+    /// confirmation covers the rest for a while.
+    backup_confirmed: Mutex<Option<(String, std::time::Instant)>>,
 }
+
+/// The user said no: the error the program that deleted gets is "not allowed".
+#[derive(Debug)]
+pub struct Refused;
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("refused by the user")
+    }
+}
+
+impl std::error::Error for Refused {}
 
 pub struct CloudFs(Arc<Shared>);
 
@@ -195,6 +221,9 @@ unsafe extern "C" {
 
 fn fail(what: &str, e: anyhow::Error) -> Errno {
     eprintln!("{what}: {e:#}");
+    if e.downcast_ref::<Refused>().is_some() {
+        return Errno::EPERM;
+    }
     Errno::EIO
 }
 
@@ -231,6 +260,7 @@ impl CloudFs {
             download_all: opts.download_all,
             mount: opts.mount,
             told_failing: Mutex::new(Default::default()),
+            backup_confirmed: Mutex::new(None),
         }))
     }
 
@@ -564,7 +594,32 @@ impl Shared {
     /// mode only the copy on this computer goes and the item stays in the
     /// folder as "online only", because the folder shows what is in the cloud.
     fn delete(&self, id: &str) -> Result<()> {
+        let in_backup = self.db.lock().unwrap().backup_of_id(id)?;
         if self.is_local(id) {
+            self.forget(id);
+        } else if !self.delete_here_only
+            && let Some((backup, rel, gone)) = in_backup
+            && backup_mode(&backup) == Some(crate::backup::Mode::Here)
+        {
+            // A PC folder backed up in "delete only here" mode.
+            if !gone {
+                // Still on the PC: deleting here would only be sent again.
+                return self.free_space(id);
+            }
+            let recent = self
+                .backup_confirmed
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|(b, t)| *b == backup && t.elapsed().as_secs() < 120);
+            let name = rel.rsplit('/').next().unwrap_or(&rel).to_string();
+            if !recent && !crate::backup::confirm_cloud_only_delete(&name) {
+                return Err(Refused.into());
+            }
+            *self.backup_confirmed.lock().unwrap() =
+                Some((backup.clone(), std::time::Instant::now()));
+            self.backend.trash(id)?;
+            self.db.lock().unwrap().backup_del(&backup, &rel)?;
             self.forget(id);
         } else if self.delete_here_only {
             self.free_space(id)?;
@@ -621,12 +676,13 @@ impl Shared {
     /// ("download everything", "keep on this device"), and protects them from
     /// the cache's clean-up. Returns how many were fetched.
     pub fn mirror_pass(&self, stop: &std::sync::atomic::AtomicBool) -> usize {
-        let files = self
-            .db
-            .lock()
-            .unwrap()
-            .wanted_files(self.download_all)
-            .unwrap_or_default();
+        let files = {
+            let db = self.db.lock().unwrap();
+            let backed = db.backup_ids().unwrap_or_default();
+            let mut files = db.wanted_files(self.download_all).unwrap_or_default();
+            files.retain(|f| !backed.contains(&f.id));
+            files
+        };
         let before = self
             .cache
             .set_kept(files.iter().map(|f| f.id.clone()).collect());

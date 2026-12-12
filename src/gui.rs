@@ -36,6 +36,8 @@ enum Done {
     Updated,
     Removed,
     Folder(Option<PathBuf>),
+    BackupFolder(Option<PathBuf>),
+    BackupsSaved,
     Failed(String),
 }
 
@@ -74,6 +76,40 @@ enum Page {
         form: Form,
     },
     Finished(Account),
+    Backups(BackupsForm),
+}
+
+/// The "Back up PC folders" page.
+struct BackupsForm {
+    all: crate::backup::Backups,
+    /// Account and mode for the next folder added.
+    account: String,
+    mode: crate::backup::Mode,
+    suggested: Vec<PathBuf>,
+}
+
+impl BackupsForm {
+    fn load(accounts: &[Account]) -> Self {
+        BackupsForm {
+            all: crate::backup::Backups::load().unwrap_or_default(),
+            account: accounts.first().map(|a| a.id.clone()).unwrap_or_default(),
+            mode: crate::backup::Mode::Sync,
+            suggested: crate::backup::suggested_folders(),
+        }
+    }
+}
+
+fn mode_text(m: crate::backup::Mode) -> &'static str {
+    match m {
+        crate::backup::Mode::Sync => tr(
+            "Sync: deleting on either side deletes on both",
+            "Sincronizar: apagar em um lado apaga nos dois",
+        ),
+        crate::backup::Mode::Here => tr(
+            "Delete only on this PC: the cloud keeps a copy",
+            "Apagar só no PC: a nuvem guarda uma cópia",
+        ),
+    }
 }
 
 struct App {
@@ -118,8 +154,7 @@ fn human(bytes: u64) -> String {
 }
 
 /// The desktop's folder dialog (KDE's through kdialog, else zenity).
-fn pick_folder(start: &str) -> Option<PathBuf> {
-    let title = tr("Folder for the files", "Pasta para os arquivos");
+fn pick_folder(start: &str, title: &str) -> Option<PathBuf> {
     let tries: [(&str, Vec<&str>); 2] = [
         (
             "kdialog",
@@ -213,6 +248,25 @@ impl App {
 
     fn poll(&mut self) {
         if let Some(rx) = &self.picker
+            && let Ok(Done::BackupFolder(path)) = rx.try_recv()
+        {
+            self.picker = None;
+            if let Some(p) = path
+                && let Page::Backups(f) = &mut self.page
+            {
+                let b = crate::backup::Backup {
+                    path: p,
+                    account: f.account.clone(),
+                    mode: f.mode,
+                    remote: None,
+                };
+                match f.all.add(b) {
+                    Ok(()) => self.save_backups(),
+                    Err(e) => self.error = Some(format!("{e:#}")),
+                }
+            }
+        }
+        if let Some(rx) = &self.picker
             && let Ok(Done::Folder(path)) = rx.try_recv()
         {
             self.picker = None;
@@ -276,7 +330,13 @@ impl App {
                     Page::Home
                 };
             }
-            Done::Folder(_) => {}
+            Done::Folder(_) | Done::BackupFolder(_) => {}
+            Done::BackupsSaved => {
+                if let Page::Backups(f) = &mut self.page {
+                    // the service wrote the cloud folder ids
+                    f.all = crate::backup::Backups::load().unwrap_or_default();
+                }
+            }
             Done::Failed(e) => {
                 self.error = Some(e);
                 if matches!(self.page, Page::SigningIn) {
@@ -336,15 +396,27 @@ impl App {
                 }
             });
         ui.add_space(8.0);
-        if ui
-            .button(
-                egui::RichText::new(tr("+ Connect another account", "+ Conectar outra conta"))
-                    .size(15.0),
-            )
-            .clicked()
-        {
-            self.page = Page::Provider;
-        }
+        ui.horizontal(|ui| {
+            if ui
+                .button(
+                    egui::RichText::new(tr("+ Connect another account", "+ Conectar outra conta"))
+                        .size(15.0),
+                )
+                .clicked()
+            {
+                self.page = Page::Provider;
+            }
+            if ui
+                .button(
+                    egui::RichText::new(tr("Back up PC folders…", "Backup de pastas do PC…"))
+                        .size(15.0),
+                )
+                .clicked()
+            {
+                self.error = None;
+                self.page = Page::Backups(BackupsForm::load(&self.accounts));
+            }
+        });
         let Some((i, what)) = action else {
             return;
         };
@@ -496,7 +568,10 @@ impl App {
                 .map(|p| p.display().to_string())
                 .unwrap_or_default();
             self.picker = Some(background(ui.ctx(), move || {
-                Done::Folder(pick_folder(&start))
+                Done::Folder(pick_folder(
+                    &start,
+                    tr("Folder for the files", "Pasta para os arquivos"),
+                ))
             }));
             return;
         }
@@ -703,6 +778,164 @@ impl App {
     }
 }
 
+impl App {
+    /// Saves backups.toml and restarts the service so it picks the change up.
+    fn save_backups(&mut self) {
+        let Page::Backups(f) = &self.page else {
+            return;
+        };
+        if let Err(e) = f.all.save() {
+            self.error = Some(format!("{e:#}"));
+            return;
+        }
+        self.error = None;
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(match setup::apply_service() {
+                Ok(()) => Done::BackupsSaved,
+                Err(e) => failed(e),
+            });
+        });
+        // the page stays usable while the service restarts
+        self.job = Some(rx);
+    }
+
+    fn backups(&mut self, ui: &mut egui::Ui) {
+        let Page::Backups(f) = &mut self.page else {
+            return;
+        };
+        let accounts = &self.accounts;
+        let name_of = |id: &str| {
+            accounts
+                .iter()
+                .find(|a| a.id == id)
+                .map(|a| a.name.clone())
+                .unwrap_or_else(|| "?".into())
+        };
+        ui.heading(tr("Back up PC folders", "Backup de pastas do PC"));
+        ui.label(tr(
+            "Each folder is copied to Computers / this PC in the chosen cloud and kept up to date.",
+            "Cada pasta é copiada para Computadores / este PC na nuvem escolhida e fica sempre atualizada.",
+        ));
+        ui.add_space(8.0);
+        let mut changed = false;
+        let mut remove: Option<usize> = None;
+        let mut pick = false;
+        let mut add: Option<PathBuf> = None;
+        egui::ScrollArea::vertical()
+            .max_height(ui.available_height() - 40.0)
+            .show(ui, |ui| {
+                if f.all.list.is_empty() {
+                    ui.label(tr("No folders yet.", "Nenhuma pasta ainda."));
+                }
+                for (i, b) in f.all.list.iter_mut().enumerate() {
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(egui::RichText::new(b.path.display().to_string()).strong());
+                        ui.label(format!(
+                            "{} {}",
+                            tr("Goes to:", "Vai para:"),
+                            name_of(&b.account)
+                        ));
+                        for m in [crate::backup::Mode::Sync, crate::backup::Mode::Here] {
+                            changed |= ui.radio_value(&mut b.mode, m, mode_text(m)).changed();
+                        }
+                        ui.horizontal(|ui| {
+                            if ui.button(tr("Open", "Abrir")).clicked() {
+                                open_folder(&b.path);
+                            }
+                            if ui
+                                .button(tr("Stop backing up", "Parar o backup"))
+                                .on_hover_text(tr(
+                                    "Nothing is deleted, here or in the cloud.",
+                                    "Nada é apagado, nem aqui nem na nuvem.",
+                                ))
+                                .clicked()
+                            {
+                                remove = Some(i);
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                }
+                ui.add_space(8.0);
+                ui.label(egui::RichText::new(tr("Add a folder", "Adicionar uma pasta")).strong());
+                if accounts.len() > 1 {
+                    egui::ComboBox::from_label(tr("Cloud", "Nuvem"))
+                        .selected_text(name_of(&f.account))
+                        .show_ui(ui, |ui| {
+                            for a in accounts {
+                                ui.selectable_value(&mut f.account, a.id.clone(), &a.name);
+                            }
+                        });
+                }
+                for m in [crate::backup::Mode::Sync, crate::backup::Mode::Here] {
+                    ui.radio_value(&mut f.mode, m, mode_text(m));
+                }
+                ui.horizontal_wrapped(|ui| {
+                    for p in &f.suggested {
+                        if f.all.list.iter().any(|b| &b.path == p) {
+                            continue;
+                        }
+                        let label = p.file_name().unwrap_or_default().to_string_lossy();
+                        if ui.button(format!("+ {label}")).clicked() {
+                            add = Some(p.clone());
+                        }
+                    }
+                    if ui.button(tr("Other folder…", "Outra pasta…")).clicked() {
+                        pick = true;
+                    }
+                });
+                ui.add_space(8.0);
+                changed |= ui
+                    .checkbox(
+                        &mut f.all.redundancy,
+                        tr(
+                            "Allow the same folder in more than one cloud",
+                            "Permitir a mesma pasta em mais de uma nuvem",
+                        ),
+                    )
+                    .on_hover_text(tr(
+                        "Costs little processing; it uses more internet and cloud space.",
+                        "Gasta pouco processamento; usa mais internet e espaço na nuvem.",
+                    ))
+                    .changed();
+            });
+        if let Some(i) = remove {
+            f.all.list.remove(i);
+            changed = true;
+        }
+        if let Some(p) = add {
+            let b = crate::backup::Backup {
+                path: p,
+                account: f.account.clone(),
+                mode: f.mode,
+                remote: None,
+            };
+            match f.all.add(b) {
+                Ok(()) => changed = true,
+                Err(e) => self.error = Some(format!("{e:#}")),
+            }
+        }
+        if pick && self.picker.is_none() {
+            let home = std::env::var("HOME").unwrap_or_default();
+            self.picker = Some(background(ui.ctx(), move || {
+                Done::BackupFolder(pick_folder(
+                    &home,
+                    tr("Folder to back up", "Pasta para o backup"),
+                ))
+            }));
+        }
+        if changed {
+            self.save_backups();
+        }
+        if ui.button(tr("Back", "Voltar")).clicked() {
+            self.error = None;
+            self.page = Page::Home;
+        }
+    }
+}
+
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll();
@@ -728,6 +961,7 @@ impl eframe::App for App {
                 Page::New { .. } => self.new_account(ui),
                 Page::Edit { .. } => self.edit(ui),
                 Page::Finished(_) => self.finished(ui),
+                Page::Backups(_) => self.backups(ui),
             }
         });
     }

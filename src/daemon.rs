@@ -166,6 +166,7 @@ pub fn mount(
     {
         let (stop3, m) = (stop.clone(), shared.clone());
         let name = acc.name.clone();
+        let generation = generation.clone();
         threads.push(std::thread::spawn(move || {
             let mut seen = u64::MAX;
             while !stop3.load(Ordering::Relaxed) {
@@ -179,6 +180,25 @@ pub fn mount(
                 }
                 std::thread::sleep(Duration::from_secs(2));
             }
+        }));
+    }
+
+    // Backups of PC folders that go to this account.
+    for b in crate::backup::Backups::load()
+        .unwrap_or_default()
+        .list
+        .into_iter()
+        .filter(|b| b.account == acc.id)
+    {
+        let engine = crate::backup::Engine::new(
+            b,
+            Db::open(&acc.db_path())?,
+            backend.clone(),
+            generation.clone(),
+        );
+        let stop4 = stop.clone();
+        threads.push(std::thread::spawn(move || {
+            crate::backup::run(engine, stop4)
         }));
     }
 

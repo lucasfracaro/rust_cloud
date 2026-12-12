@@ -25,7 +25,7 @@ in the context menu. A tray icon shows the sync state, pauses syncing and opens 
 | E2 | Writing, upload queue, conflict copies, setup window, download and delete modes | done |
 | E3 | File states, "Keep on this device" / "Free up space" in Dolphin, tray icon, notifications | done |
 | E4 | Dolphin overlay icons, settings window, Google Docs as links | done |
-| E5 | Backup of PC folders (Documents, Desktop, Pictures…), per folder: sync or delete only here | |
+| E5 | Backup of PC folders (Documents, Desktop, Pictures…), per folder: sync or delete only here | done |
 | E6 | More clouds through rclone (MEGA, OneDrive, Dropbox…), AUR | |
 
 ## Design
@@ -42,6 +42,18 @@ in the context menu. A tray icon shows the sync state, pauses syncing and opens 
 - Dolphin's "Move to Trash" follows the same choice; the trash folder inside the cloud folder
   stays on this computer.
 - Temporary and lock files (`.~lock.*#`, `~$*`, `*.swp`, `*.part`…) stay on this computer.
+- **Backup of PC folders** (Documents, Desktop, Pictures…), like the Drive app on Windows: each
+  folder goes to `Computers/<this PC>/<folder>` in one cloud and chooses its mode:
+  - **Sync**: both sides stay the same; deleting on one side deletes on the other (files on
+    this computer go to the KDE trash, files in the cloud to the cloud's trash).
+  - **Delete only on this PC**: the cloud keeps a copy of what is deleted here. Deleting such a
+    file in the cloud folder, where it is the only copy left, asks twice.
+
+  Changes here are seen through inotify and changes in the cloud through the change feed: no
+  scanning loop. A file changed on both sides keeps both versions. If most of a folder's files
+  vanish from the cloud at once, nothing is deleted here and a notice says so. The same folder
+  in more than one cloud is possible but off by default (it costs little processing, but more
+  internet and cloud space).
 - Providers implement one `Backend` trait (`src/backend`). Google Drive is native; other clouds
   will go through `rclone rcd`, without the user having to configure rclone.
 
@@ -67,6 +79,8 @@ rust_cloud status
 rust_cloud ls "Google Drive" -l
 rust_cloud keep ~/Clouds/Google\ Drive/Photos   # keep on this device
 rust_cloud free ~/Clouds/Google\ Drive/Photos   # free up space
+rust_cloud backup add ~/Documents --mode sync    # back up a PC folder (--mode here: delete only on this PC)
+rust_cloud backup list
 ```
 
 Without a cloud account, a local folder can play the cloud:

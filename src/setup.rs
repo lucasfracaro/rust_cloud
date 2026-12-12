@@ -204,7 +204,15 @@ fn systemctl(args: &[&str]) -> Result<()> {
 /// Installs the background service (starts with the session) and restarts
 /// it so it picks up the accounts as they are now. With no accounts left it
 /// is turned off instead.
+/// A test home (`RUST_CLOUD_HOME`) never touches the real service.
+fn test_home() -> bool {
+    std::env::var_os("RUST_CLOUD_HOME").is_some()
+}
+
 pub fn apply_service() -> Result<()> {
+    if test_home() {
+        return Ok(());
+    }
     let path = desktop::unit_path();
     if Accounts::load()?.list.is_empty() {
         let _ = systemctl(&["disable", "--now", "rust_cloud.service"]);
@@ -223,6 +231,9 @@ pub fn apply_service() -> Result<()> {
 }
 
 pub fn remove_service() -> Result<()> {
+    if test_home() {
+        return Ok(());
+    }
     let path = desktop::unit_path();
     let _ = systemctl(&["disable", "--now", "rust_cloud.service"]);
     let _ = std::fs::remove_file(&path);

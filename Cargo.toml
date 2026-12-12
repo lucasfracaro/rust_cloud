@@ -26,3 +26,4 @@ ureq = { version = "3.6.0", features = ["json"] }
 url = "2.5.9"
 zbus = "5"
 ksni = { version = "0.3", features = ["blocking"] }
+inotify = "0.11.5"

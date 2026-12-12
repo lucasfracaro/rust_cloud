@@ -137,10 +137,24 @@ impl Backend for LocalDir {
     /// Deletions are not detected; a fresh listing picks them up.
     fn changes(&self, cursor: &str) -> Result<(Vec<Change>, String)> {
         let next = (cursor.parse::<u64>().unwrap_or(0) + 1).to_string();
-        Ok((
-            self.snapshot()?.into_iter().map(Change::Upsert).collect(),
-            next,
-        ))
+        let now = self.snapshot()?;
+        let seen: std::collections::HashSet<&str> = now.iter().map(|i| i.id.as_str()).collect();
+        // Known items no longer in the folder were deleted.
+        let gone: Vec<String> = {
+            let mut paths = self.paths.lock().unwrap();
+            let gone: Vec<String> = paths
+                .keys()
+                .filter(|id| *id != ROOT && !seen.contains(id.as_str()))
+                .cloned()
+                .collect();
+            for id in &gone {
+                paths.remove(id);
+            }
+            gone
+        };
+        let mut changes: Vec<Change> = now.into_iter().map(Change::Upsert).collect();
+        changes.extend(gone.into_iter().map(Change::Removed));
+        Ok((changes, next))
     }
 
     fn download(&self, id: &str, offset: u64, len: u64) -> Result<Vec<u8>> {

@@ -49,9 +49,37 @@ CREATE TABLE IF NOT EXISTS uploads(
 -- 'Keep on this device' (here = 1) or 'Free up space' (here = 0) chosen for
 -- an item and everything under it; the nearest choice up the tree wins.
 CREATE TABLE IF NOT EXISTS keep(id TEXT PRIMARY KEY, here INTEGER NOT NULL);
+-- Backed-up PC folders: what each path was at the last pass (local size and
+-- time, cloud version), to tell which side changed. gone = 1: deleted here in
+-- a 'delete only here' backup, so the cloud copy is left alone.
+CREATE TABLE IF NOT EXISTS backup_files(
+    backup  TEXT NOT NULL,
+    rel     TEXT NOT NULL,
+    id      TEXT NOT NULL,
+    is_dir  INTEGER NOT NULL,
+    size    INTEGER NOT NULL,
+    mtime   INTEGER NOT NULL,
+    version TEXT NOT NULL,
+    gone    INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(backup, rel)
+);
+CREATE INDEX IF NOT EXISTS backup_files_id ON backup_files(id);
 CREATE INDEX IF NOT EXISTS items_parent ON items(parent, name);
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 ";
+
+/// What a backed-up path was at the last pass.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BackupRec {
+    pub id: String,
+    pub is_dir: bool,
+    pub size: u64,
+    /// Local modification time, nanoseconds.
+    pub mtime: i64,
+    /// Cloud version (`version_of`).
+    pub version: String,
+    pub gone: bool,
+}
 
 /// A cloud name as a file name: `/` cannot appear in a Linux file name, so it
 /// becomes the full-width slash (as rclone does).
@@ -476,6 +504,84 @@ impl Db {
             }
         }
         Ok(wanted)
+    }
+
+    pub fn backup_records(&self, backup: &str) -> Result<HashMap<String, BackupRec>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT rel, id, is_dir, size, mtime, version, gone FROM backup_files WHERE backup = ?1",
+        )?;
+        let rows = stmt.query_map([backup], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                BackupRec {
+                    id: r.get(1)?,
+                    is_dir: r.get(2)?,
+                    size: r.get::<_, i64>(3)? as u64,
+                    mtime: r.get(4)?,
+                    version: r.get(5)?,
+                    gone: r.get(6)?,
+                },
+            ))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn backup_put(&self, backup: &str, rel: &str, rec: &BackupRec) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO backup_files(backup, rel, id, is_dir, size, mtime, version, gone)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(backup, rel) DO UPDATE SET id = excluded.id, is_dir = excluded.is_dir,
+                 size = excluded.size, mtime = excluded.mtime, version = excluded.version,
+                 gone = excluded.gone",
+            params![
+                backup,
+                rel,
+                rec.id,
+                rec.is_dir,
+                rec.size as i64,
+                rec.mtime,
+                rec.version,
+                rec.gone
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn backup_del(&self, backup: &str, rel: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM backup_files WHERE backup = ?1 AND rel = ?2",
+            params![backup, rel],
+        )?;
+        Ok(())
+    }
+
+    /// Forgets a backup (it was removed from the list).
+    pub fn backup_clear(&self, backup: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM backup_files WHERE backup = ?1", [backup])?;
+        Ok(())
+    }
+
+    /// Cloud ids of every backed-up item: the backup keeps them on the PC
+    /// itself, so the cloud folder never needs a second copy.
+    pub fn backup_ids(&self) -> Result<std::collections::HashSet<String>> {
+        let mut st = self.conn.prepare("SELECT id FROM backup_files")?;
+        let ids = st
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(ids)
+    }
+
+    /// The backup record of a cloud item, if it belongs to one: (backup, rel, gone).
+    pub fn backup_of_id(&self, id: &str) -> Result<Option<(String, String, bool)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT backup, rel, gone FROM backup_files WHERE id = ?1 LIMIT 1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?)
     }
 
     /// Failed upload attempts of a queued change (0 when not queued).

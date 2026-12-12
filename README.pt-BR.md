@@ -27,7 +27,7 @@ pausa a sincronização e abre as pastas.
 | E2 | Escrita, fila de envio, cópias de conflito, janela de configuração, modos de download e de exclusão | pronta |
 | E3 | Estados dos arquivos, "Manter neste dispositivo" / "Liberar espaço" no Dolphin, bandeja, notificações | pronta |
 | E4 | Ícones de estado no Dolphin, janela de configurações, Google Docs como atalhos | pronta |
-| E5 | Backup de pastas do PC (Documentos, Área de trabalho, Imagens…), por pasta: sincronizar ou apagar só aqui | |
+| E5 | Backup de pastas do PC (Documentos, Área de trabalho, Imagens…), por pasta: sincronizar ou apagar só aqui | pronta |
 | E6 | Outras nuvens pelo rclone (MEGA, OneDrive, Dropbox…), AUR | |
 
 ## Como funciona
@@ -45,6 +45,18 @@ pausa a sincronização e abre as pastas.
   fica só neste computador.
 - Arquivos temporários e de trava (`.~lock.*#`, `~$*`, `*.swp`, `*.part`…) ficam só neste
   computador.
+- **Backup de pastas do PC** (Documentos, Área de trabalho, Imagens…), como o Drive do Windows:
+  cada pasta vai para `Computadores/<este PC>/<pasta>` numa nuvem e escolhe o modo:
+  - **Sincronizar**: os dois lados ficam iguais; apagar num lado apaga no outro (os arquivos
+    deste computador vão para a lixeira do KDE, os da nuvem para a lixeira da nuvem).
+  - **Apagar só no PC**: a nuvem guarda uma cópia do que for apagado aqui. Apagar esse arquivo
+    na pasta da nuvem, onde está a única cópia, pede confirmação duas vezes.
+
+  As mudanças daqui chegam pelo inotify e as da nuvem pelo feed de mudanças: sem varredura
+  constante. Arquivo mudado dos dois lados guarda as duas versões. Se a maior parte dos arquivos
+  de uma pasta some da nuvem de uma vez, nada é apagado aqui e um aviso explica. A mesma pasta em
+  mais de uma nuvem é possível, mas vem desligada (gasta pouco processamento, mas mais internet e
+  espaço na nuvem).
 - Os provedores implementam o trait `Backend` (`src/backend`). O Google Drive é nativo; as
   outras nuvens vão pelo `rclone rcd`, sem o usuário precisar configurar o rclone.
 
@@ -71,6 +83,8 @@ rust_cloud status
 rust_cloud ls "Google Drive" -l
 rust_cloud keep ~/Nuvens/Google\ Drive/Fotos   # manter neste dispositivo
 rust_cloud free ~/Nuvens/Google\ Drive/Fotos   # liberar espaço
+rust_cloud backup add ~/Documentos --mode sync   # backup de uma pasta do PC (--mode here: apagar só no PC)
+rust_cloud backup list
 ```
 
 Sem conta de nuvem, uma pasta local pode fazer o papel da nuvem:
