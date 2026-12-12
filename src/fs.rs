@@ -15,6 +15,7 @@ use fuser::{
 };
 use std::collections::HashMap;
 use std::ffi::OsStr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -22,6 +23,19 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const TTL: Duration = Duration::from_secs(1);
 pub const XATTR_STATE: &str = "user.cloud.state";
 pub const XATTR_ID: &str = "user.cloud.id";
+/// Written by the file manager's menu: "1" = keep on this device,
+/// "0" = free up space.
+pub const XATTR_KEEP: &str = "user.cloud.keep";
+
+/// How an account's folder behaves.
+pub struct Options {
+    /// Deleting in the folder only removes the copy on this computer.
+    pub delete_here_only: bool,
+    /// Every file is kept on this computer.
+    pub download_all: bool,
+    /// Where the folder is mounted (to tell the file manager what changed).
+    pub mount: PathBuf,
+}
 /// File handle of a file opened for writing.
 const WRITER: FileHandle = FileHandle(1);
 const O_TRUNC: i32 = 0o1000;
@@ -164,6 +178,10 @@ pub struct Shared {
     mounted_at: u64,
     /// Deleting in the folder only removes the item from this computer.
     delete_here_only: bool,
+    download_all: bool,
+    mount: PathBuf,
+    /// Uploads that failed often enough to have told the user.
+    told_failing: Mutex<std::collections::HashSet<String>>,
 }
 
 pub struct CloudFs(Arc<Shared>);
@@ -188,7 +206,7 @@ impl CloudFs {
         cache: Arc<Cache>,
         generation: Arc<AtomicU64>,
         quota: Option<(u64, u64)>,
-        delete_here_only: bool,
+        opts: Options,
     ) -> Self {
         let mut inodes = Inodes {
             next: 1,
@@ -209,7 +227,10 @@ impl CloudFs {
             gid: unsafe { libc_getgid() },
             quota,
             mounted_at: crate::auth::now(),
-            delete_here_only,
+            delete_here_only: opts.delete_here_only,
+            download_all: opts.download_all,
+            mount: opts.mount,
+            told_failing: Mutex::new(Default::default()),
         }))
     }
 
@@ -394,15 +415,91 @@ impl Shared {
         Some((self.attr(ino, &item), ino))
     }
 
+    /// What the file manager shows for an item: `online`, `partial`,
+    /// `cached`, `kept` (always on this device), `downloading`, `pending`,
+    /// `error` (could not be sent yet), `document`, `local`, or for folders
+    /// `folder` / `folder-kept`.
     fn state_of(&self, item: &RemoteItem) -> &'static str {
+        let kept = || {
+            self.db
+                .lock()
+                .unwrap()
+                .keep_of(&item.id)
+                .ok()
+                .flatten()
+                .unwrap_or(self.download_all)
+        };
         if item.is_dir {
-            "folder"
-        } else if is_online_document(&item.mime, false) {
-            "document"
-        } else if self.is_local(&item.id) {
-            "local"
+            return if kept() { "folder-kept" } else { "folder" };
+        }
+        if is_online_document(&item.mime, false) {
+            return "document";
+        }
+        if self.is_local(&item.id) {
+            return "local";
+        }
+        match self.cache.state(item) {
+            Local::Pending
+                if self
+                    .db
+                    .lock()
+                    .unwrap()
+                    .upload_attempts(&item.id)
+                    .unwrap_or(0)
+                    >= 2 =>
+            {
+                "error"
+            }
+            Local::Cached if kept() => "kept",
+            st => st.as_str(),
+        }
+    }
+
+    /// (changes waiting to be sent, of which failing).
+    pub fn upload_summary(&self) -> (u64, u64) {
+        let db = self.db.lock().unwrap();
+        (
+            db.pending_uploads().unwrap_or(0),
+            db.failing_uploads().unwrap_or(0),
+        )
+    }
+
+    /// Where an item is in the mounted folder.
+    pub fn path_of(&self, id: &str) -> Option<PathBuf> {
+        let mut chain = Vec::new();
+        let mut cur = id.to_string();
+        while cur != self.root_id {
+            let parent = self.db.lock().unwrap().get(&cur).ok()??.parent?;
+            chain.push((parent.clone(), cur));
+            cur = parent;
+            if chain.len() > 256 {
+                return None;
+            }
+        }
+        let mut path = self.mount.clone();
+        for (parent, child) in chain.iter().rev() {
+            let list = self.children(parent)?;
+            path.push(&list.iter().find(|e| &e.id == child)?.local_name);
+        }
+        Some(path)
+    }
+
+    /// Tells the file manager to redraw these items.
+    fn redraw(&self, ids: &[String]) {
+        let paths: Vec<PathBuf> = ids.iter().filter_map(|id| self.path_of(id)).collect();
+        crate::notify::files_changed(&paths);
+    }
+
+    /// "Keep on this device" (true) or "Free up space" (false) for a file or
+    /// a whole folder.
+    pub fn set_keep(&self, id: &str, keep: bool) -> Result<()> {
+        if keep {
+            self.db.lock().unwrap().set_keep(id, Some(true))?;
+            // the download thread picks it up
+            self.changed();
+            Ok(())
         } else {
-            self.cache.state(item).as_str()
+            self.free_space(id)
         }
     }
 
@@ -482,20 +579,31 @@ impl Shared {
     /// stay in the cloud. Changes not sent yet are sent first, so nothing is
     /// lost.
     pub fn free_space(&self, id: &str) -> Result<()> {
+        {
+            // Kept (by a folder's choice or "download everything"): record
+            // the exception, or it would come straight back.
+            let db = self.db.lock().unwrap();
+            if db.keep_of(id)?.unwrap_or(self.download_all) {
+                db.set_keep(id, Some(false))?;
+            } else {
+                db.set_keep(id, None)?;
+            }
+        }
         let ids = self.db.lock().unwrap().files_under(id)?;
-        for f in ids {
-            if self.writers.lock().unwrap().contains_key(&f) {
+        for f in &ids {
+            if self.writers.lock().unwrap().contains_key(f) {
                 bail!("{f} is open");
             }
-            if self.cache.dirty(&f) > 0 {
-                let queued = self.db.lock().unwrap().queued_base(&f)?;
-                let base = queued.unwrap_or_else(|| self.base_of(&f));
-                self.upload_one(&f, &base)?;
-                self.db.lock().unwrap().upload_done(&f)?;
+            if self.cache.dirty(f) > 0 {
+                let queued = self.db.lock().unwrap().queued_base(f)?;
+                let base = queued.unwrap_or_else(|| self.base_of(f));
+                self.upload_one(f, &base)?;
+                self.db.lock().unwrap().upload_done(f)?;
             }
-            self.cache.free(&f)?;
+            self.cache.free(f)?;
         }
         self.changed();
+        self.redraw(&ids);
         Ok(())
     }
 
@@ -509,25 +617,46 @@ impl Shared {
         Ok(())
     }
 
-    /// Downloads every file not yet on disk ("download everything" mode).
-    /// Returns how many were fetched.
+    /// Downloads the files that should be on this computer and are not
+    /// ("download everything", "keep on this device"), and protects them from
+    /// the cache's clean-up. Returns how many were fetched.
     pub fn mirror_pass(&self, stop: &std::sync::atomic::AtomicBool) -> usize {
-        let files = self.db.lock().unwrap().all_files().unwrap_or_default();
+        let files = self
+            .db
+            .lock()
+            .unwrap()
+            .wanted_files(self.download_all)
+            .unwrap_or_default();
+        let before = self
+            .cache
+            .set_kept(files.iter().map(|f| f.id.clone()).collect());
         let mut n = 0;
+        let mut done = Vec::new();
         for item in files {
             if stop.load(Ordering::Relaxed) {
                 break;
             }
-            if is_online_document(&item.mime, false)
-                || matches!(self.cache.state(&item), Local::Cached | Local::Pending)
-            {
+            if is_online_document(&item.mime, false) {
                 continue;
             }
-            match self.cache.ensure_full(&item, self.backend.as_ref()) {
-                Ok(()) => n += 1,
-                Err(e) => eprintln!("download {}: {e:#}", item.name),
+            match self.cache.state(&item) {
+                // already here: only the icon changes, to "kept"
+                Local::Cached if !before.contains(&item.id) => done.push(item.id.clone()),
+                Local::Cached => {}
+                Local::Pending | Local::Busy => {}
+                _ => match self.cache.ensure_full(&item, self.backend.as_ref()) {
+                    Ok(()) => {
+                        n += 1;
+                        done.push(item.id.clone());
+                    }
+                    Err(e) => eprintln!("download {}: {e:#}", item.name),
+                },
+            }
+            if done.len() >= 50 {
+                self.redraw(&std::mem::take(&mut done));
             }
         }
+        self.redraw(&done);
         n
     }
 
@@ -543,10 +672,31 @@ impl Shared {
             return Ok(false);
         };
         match self.upload_one(&id, &base) {
-            Ok(()) => {}
+            Ok(()) => {
+                self.told_failing.lock().unwrap().remove(&id);
+                self.redraw(std::slice::from_ref(&id));
+            }
             Err(e) => {
                 let wait = (5u64 << attempts.min(7)).min(600);
                 eprintln!("upload {id}: {e:#} (retry in {wait} s)");
+                if attempts + 1 >= 3 && self.told_failing.lock().unwrap().insert(id.clone()) {
+                    let name = self.item(&id).map(|i| i.name).unwrap_or_default();
+                    crate::notify::notice(
+                        &format!(
+                            "{} {name}",
+                            crate::tr("Could not send", "Não consegui enviar")
+                        ),
+                        &format!(
+                            "{e:#}\n{}",
+                            crate::tr(
+                                "It stays on this computer and will be tried again.",
+                                "Ele continua neste computador e será tentado de novo."
+                            )
+                        ),
+                        "dialog-warning",
+                    );
+                    self.redraw(std::slice::from_ref(&id));
+                }
                 self.db
                     .lock()
                     .unwrap()
@@ -581,9 +731,22 @@ impl Shared {
                 db.upsert(&up)?;
                 db.upsert(&r)?;
                 db.upload_done(id)?;
+                drop(db);
                 eprintln!(
                     "{}: changed on both sides, kept a conflict copy",
                     local.name
+                );
+                crate::notify::notice(
+                    &format!("{}: {}", crate::tr("Conflict", "Conflito"), local.name),
+                    &format!(
+                        "{} \"{}\".",
+                        crate::tr(
+                            "It changed in the cloud and here. Both were kept; yours is",
+                            "Ele mudou na nuvem e aqui. As duas versões foram guardadas; a sua é"
+                        ),
+                        up.name
+                    ),
+                    "dialog-information",
                 );
             }
             // Deleted in the cloud meanwhile: put it back with our content.
@@ -1105,6 +1268,37 @@ impl Filesystem for CloudFs {
             _ => return reply.error(Errno::ENODATA),
         };
         reply_xattr(reply, value.as_bytes(), size);
+    }
+
+    fn setxattr(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        name: &OsStr,
+        value: &[u8],
+        _flags: i32,
+        _position: u32,
+        reply: ReplyEmpty,
+    ) {
+        if name.to_str() != Some(XATTR_KEEP) {
+            return reply.error(Errno::EPERM);
+        }
+        let keep = match value {
+            b"1" => true,
+            b"0" => false,
+            _ => return reply.error(Errno::EINVAL),
+        };
+        let s = &self.0;
+        let Some(id) = s.id_of(ino) else {
+            return reply.error(Errno::ENOENT);
+        };
+        if s.is_local(&id) || id == s.root_id && !keep && s.download_all {
+            return reply.error(Errno::EPERM);
+        }
+        self.spawn(move |s| match s.set_keep(&id, keep) {
+            Ok(()) => reply.ok(),
+            Err(e) => reply.error(fail(&id, e)),
+        });
     }
 
     fn listxattr(&self, _req: &Request, _ino: INodeNo, size: u32, reply: ReplyXattr) {

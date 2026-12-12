@@ -24,3 +24,5 @@ signal-hook = "0.4.6"
 toml = "1.2.3"
 ureq = { version = "3.6.0", features = ["json"] }
 url = "2.5.9"
+zbus = "5"
+ksni = { version = "0.3", features = ["blocking"] }

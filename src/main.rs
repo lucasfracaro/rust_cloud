@@ -10,11 +10,13 @@ mod desktop;
 mod fs;
 #[cfg(feature = "gui")]
 mod gui;
+mod notify;
 mod paths;
 mod secrets;
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
 mod setup;
 mod sync;
+mod tray;
 
 use accounts::{Account, Accounts, Delete, Download};
 use anyhow::{Context, Result, bail};
@@ -83,6 +85,16 @@ enum Cmd {
     Service(ServiceCmd),
     /// Opens the setup window.
     Setup,
+    /// "Keep on this device": download these files or folders and keep them.
+    Keep {
+        #[arg(required = true)]
+        paths: Vec<std::path::PathBuf>,
+    },
+    /// "Free up space": drop the copies on this computer; they stay in the cloud.
+    Free {
+        #[arg(required = true)]
+        paths: Vec<std::path::PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -426,6 +438,8 @@ fn main() -> Result<()> {
             folder,
         }) => set(&account, download, delete, folder),
         Cmd::Setup => open_window(),
+        Cmd::Keep { paths } => set_keep(&paths, true),
+        Cmd::Free { paths } => set_keep(&paths, false),
         Cmd::Account(AccountCmd::List) => {
             for a in Accounts::load()?.list {
                 println!(
@@ -531,10 +545,57 @@ fn run_daemon(only: Option<String>, interval: u64) -> Result<()> {
         signal_hook::consts::SIGINT,
         signal_hook::consts::SIGTERM,
     ])?;
-    signals.forever().next();
-    eprintln!("stopping");
-    stop.store(true, Ordering::Relaxed);
+    let folders: Vec<_> = list
+        .iter()
+        .filter(|a| daemon::is_mounted(&a.mount))
+        .map(|a| (a.name.clone(), a.mount.clone()))
+        .collect();
+    std::thread::scope(|sc| {
+        sc.spawn(|| tray::run(&mounted, folders, &stop));
+        signals.forever().next();
+        eprintln!("stopping");
+        stop.store(true, Ordering::Relaxed);
+    });
     drop(mounted);
+    Ok(())
+}
+
+/// Asks the folder's service to keep or free items (through an extended
+/// attribute, so it works for any path inside a cloud folder).
+fn set_keep(paths: &[std::path::PathBuf], keep: bool) -> Result<()> {
+    let value: &[u8] = if keep { b"1" } else { b"0" };
+    let name = std::ffi::CString::new(fs::XATTR_KEEP)?;
+    let state = std::ffi::CString::new(fs::XATTR_STATE)?;
+    let mut failed = 0;
+    for p in paths {
+        let c = std::ffi::CString::new(p.as_os_str().as_encoded_bytes())?;
+        // Only items of a cloud folder answer the state attribute.
+        // SAFETY: valid C strings; a null buffer of size 0 asks for the length.
+        let in_cloud =
+            unsafe { libc::getxattr(c.as_ptr(), state.as_ptr(), std::ptr::null_mut(), 0) } > 0;
+        if !in_cloud {
+            eprintln!("{}: not in a cloud folder", p.display());
+            failed += 1;
+            continue;
+        }
+        // SAFETY: valid C strings and a buffer of the given length.
+        let r = unsafe {
+            libc::setxattr(
+                c.as_ptr(),
+                name.as_ptr(),
+                value.as_ptr().cast(),
+                value.len(),
+                0,
+            )
+        };
+        if r != 0 {
+            eprintln!("{}: {}", p.display(), std::io::Error::last_os_error());
+            failed += 1;
+        }
+    }
+    if failed > 0 {
+        bail!("{failed} of {} failed", paths.len());
+    }
     Ok(())
 }
 

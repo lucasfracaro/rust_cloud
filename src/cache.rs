@@ -40,6 +40,8 @@ pub struct Cache {
     dir: PathBuf,
     limit: u64,
     files: Mutex<HashMap<String, Slot>>,
+    /// Files kept on this device: never evicted.
+    kept: Mutex<std::collections::HashSet<String>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,12 +93,22 @@ impl Cache {
             dir,
             limit,
             files: Mutex::new(HashMap::new()),
+            kept: Mutex::new(Default::default()),
         })
     }
 
     fn key(id: &str) -> String {
         let h = Sha256::digest(id.as_bytes());
         h.iter().take(16).map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// The files that must stay on disk ("keep on this device").
+    /// Returns the set it replaces.
+    pub fn set_kept(
+        &self,
+        ids: std::collections::HashSet<String>,
+    ) -> std::collections::HashSet<String> {
+        std::mem::replace(&mut *self.kept.lock().unwrap(), ids)
     }
 
     pub fn data_path(&self, id: &str) -> PathBuf {
@@ -485,7 +497,7 @@ impl Cache {
             if used <= self.limit {
                 break;
             }
-            if id == keep {
+            if id == keep || self.kept.lock().unwrap().contains(&id) {
                 continue;
             }
             let slot = self.slot(&id);

@@ -1,0 +1,8 @@
+{
+    "KPlugin": {
+        "Name": "rust_cloud file states",
+        "Name[pt_BR]": "Estados dos arquivos do rust_cloud",
+        "Description": "Shows whether each file of a cloud folder is only online, on this computer or being sent",
+        "Description[pt_BR]": "Mostra se cada arquivo da pasta da nuvem está só online, neste computador ou sendo enviado"
+    }
+}

@@ -9,20 +9,24 @@ folder (`~/Clouds/Google Drive`, `~/Clouds/MEGA`…). Focused on KDE Plasma.
 
 ## Status
 
-Early work. Stages **E0** to **E2** are in: a setup window that signs in through the browser,
+Early work. Stages **E0** to **E4** are in: a setup window that signs in through the browser,
 a local copy of the Drive tree (SQLite) kept up to date with the Drive change feed, and a folder
 per account (FUSE) whose files are downloaded in 4 MB chunks as programs read them. Files can be
 created, edited, moved and deleted there; changes go up through a queue that survives being
-offline and keeps both versions when a file changed in the cloud too.
+offline and keeps both versions when a file changed in the cloud too. Dolphin shows each file's
+state (cloud = online only, green check = on this computer, filled check = always kept here,
+arrows = syncing, red X = could not be sent) and has **Keep on this device** / **Free up space**
+in the context menu. A tray icon shows the sync state, pauses syncing and opens the folders.
 
 | Stage | What | State |
 | --- | --- | --- |
 | E0 | Sign-in, several accounts, listing and change feed, CLI | done |
 | E1 | Read-only FUSE folder, files downloaded on open, cache, Dolphin Places | done |
 | E2 | Writing, upload queue, conflict copies, setup window, download and delete modes | done |
-| E3 | File states, "Keep on this device" / "Free up space" in Dolphin, tray icon | |
-| E4 | Dolphin overlay icons, settings window, Google Docs as links | |
-| E5 | More clouds through rclone (MEGA, OneDrive, Dropbox…), mirrored folders, AUR | |
+| E3 | File states, "Keep on this device" / "Free up space" in Dolphin, tray icon, notifications | done |
+| E4 | Dolphin overlay icons, settings window, Google Docs as links | done |
+| E5 | Backup of PC folders (Documents, Desktop, Pictures…), per folder: sync or delete only here | |
+| E6 | More clouds through rclone (MEGA, OneDrive, Dropbox…), AUR | |
 
 ## Design
 
@@ -47,8 +51,9 @@ offline and keeps both versions when a file changed in the cloud too.
 ./install.sh
 ```
 
-Builds the program (needs `rust` and `fuse3`), installs it in `~/.local/bin` with a
-**rust_cloud** entry in the application menu, and opens the setup window. There you connect an
+Builds the program (needs `rust` and `fuse3`; the Dolphin plugins need `cmake`), installs it in
+`~/.local/bin` with a **rust_cloud** entry in the application menu and the Dolphin plugins in
+`~/.local` (they show up after logging out and in once), and opens the setup window. There you connect an
 account, choose its folder (type a path or **Browse…**), the download and delete modes, and the
 background service is set up to start with the session. Nothing else to run. On Arch,
 `packaging/arch/PKGBUILD` builds a package.
@@ -60,6 +65,8 @@ rust_cloud account add gdrive --folder ~/Drive --download on-demand --delete clo
 rust_cloud account set "Google Drive" --delete here
 rust_cloud status
 rust_cloud ls "Google Drive" -l
+rust_cloud keep ~/Clouds/Google\ Drive/Photos   # keep on this device
+rust_cloud free ~/Clouds/Google\ Drive/Photos   # free up space
 ```
 
 Without a cloud account, a local folder can play the cloud:

@@ -10,20 +10,25 @@ Plasma.
 
 ## Estado
 
-Começo. As etapas **E0** a **E2** estão prontas: uma janela de configuração que faz o login
+Começo. As etapas **E0** a **E4** estão prontas: uma janela de configuração que faz o login
 pelo navegador, cópia local da árvore do Drive (SQLite) atualizada pelas mudanças do Drive, e uma
 pasta por conta (FUSE) cujos arquivos são baixados em trechos de 4 MB conforme os programas leem.
 Dá para criar, editar, mover e apagar arquivos nela; as mudanças sobem por uma fila que aguenta
-ficar sem internet e guarda as duas versões quando o arquivo também mudou na nuvem.
+ficar sem internet e guarda as duas versões quando o arquivo também mudou na nuvem. O Dolphin
+mostra o estado de cada arquivo (nuvem = só online, check verde = neste computador, check cheio =
+sempre mantido aqui, setas = sincronizando, X vermelho = não foi enviado) e tem **Manter neste
+dispositivo** / **Liberar espaço** no botão direito. Um ícone na bandeja mostra o estado,
+pausa a sincronização e abre as pastas.
 
 | Etapa | O quê | Estado |
 | --- | --- | --- |
 | E0 | Login, várias contas, listagem e mudanças, CLI | pronta |
 | E1 | Pasta FUSE só leitura, download ao abrir, cache, Locais do Dolphin | pronta |
 | E2 | Escrita, fila de envio, cópias de conflito, janela de configuração, modos de download e de exclusão | pronta |
-| E3 | Estados dos arquivos, "Manter neste dispositivo" / "Liberar espaço" no Dolphin, bandeja | |
-| E4 | Ícones de estado no Dolphin, janela de configurações, Google Docs como atalhos | |
-| E5 | Outras nuvens pelo rclone (MEGA, OneDrive, Dropbox…), pastas espelhadas, AUR | |
+| E3 | Estados dos arquivos, "Manter neste dispositivo" / "Liberar espaço" no Dolphin, bandeja, notificações | pronta |
+| E4 | Ícones de estado no Dolphin, janela de configurações, Google Docs como atalhos | pronta |
+| E5 | Backup de pastas do PC (Documentos, Área de trabalho, Imagens…), por pasta: sincronizar ou apagar só aqui | |
+| E6 | Outras nuvens pelo rclone (MEGA, OneDrive, Dropbox…), AUR | |
 
 ## Como funciona
 
@@ -49,8 +54,10 @@ ficar sem internet e guarda as duas versões quando o arquivo também mudou na n
 ./install.sh
 ```
 
-Compila o programa (precisa de `rust` e `fuse3`), instala em `~/.local/bin` com o atalho
-**rust_cloud** no menu de aplicativos e abre a janela de configuração. Nela você conecta a
+Compila o programa (precisa de `rust` e `fuse3`; os plugins do Dolphin precisam do `cmake`),
+instala em `~/.local/bin` com o atalho **rust_cloud** no menu de aplicativos e os plugins do
+Dolphin em `~/.local` (aparecem depois de sair e entrar na sessão uma vez), e abre a janela de
+configuração. Nela você conecta a
 conta, escolhe a pasta (digitando o caminho ou em **Procurar…**), os modos de download e de
 exclusão, e o serviço fica configurado para iniciar com a sessão. Nada mais para rodar. No Arch,
 `packaging/arch/PKGBUILD` gera um pacote.
@@ -62,6 +69,8 @@ rust_cloud account add gdrive --folder ~/Drive --download on-demand --delete clo
 rust_cloud account set "Google Drive" --delete here
 rust_cloud status
 rust_cloud ls "Google Drive" -l
+rust_cloud keep ~/Nuvens/Google\ Drive/Fotos   # manter neste dispositivo
+rust_cloud free ~/Nuvens/Google\ Drive/Fotos   # liberar espaço
 ```
 
 Sem conta de nuvem, uma pasta local pode fazer o papel da nuvem:

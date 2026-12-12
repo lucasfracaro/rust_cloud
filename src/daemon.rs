@@ -16,6 +16,17 @@ use std::time::Duration;
 pub struct Mounted {
     _session: BackgroundSession,
     threads: Vec<std::thread::JoinHandle<()>>,
+    pub shared: Arc<crate::fs::Shared>,
+    /// The last check with the cloud worked.
+    pub online: Arc<AtomicBool>,
+}
+
+/// "Pause syncing" from the tray: no checks, uploads or downloads in the
+/// background (files opened in the folder still download).
+pub static PAUSED: AtomicBool = AtomicBool::new(false);
+
+fn paused() -> bool {
+    PAUSED.load(Ordering::Relaxed)
 }
 
 pub fn is_mounted(path: &Path) -> bool {
@@ -79,7 +90,11 @@ pub fn mount(
         cache,
         generation.clone(),
         quota,
-        acc.delete == Delete::Here,
+        crate::fs::Options {
+            delete_here_only: acc.delete == Delete::Here,
+            download_all: mirror,
+            mount: acc.mount.clone(),
+        },
     );
     let shared = fs.shared();
 
@@ -103,17 +118,21 @@ pub fn mount(
     let sync_db = Db::open(&acc.db_path())?;
     let name = acc.name.clone();
     let (stop1, backend1, generation1) = (stop.clone(), backend.clone(), generation.clone());
+    let online = Arc::new(AtomicBool::new(true));
+    let online1 = online.clone();
     threads.push(std::thread::spawn(move || {
         // First check right away: the folder may have been down for a while.
         let mut waited = interval;
         while !stop1.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(250));
             waited += Duration::from_millis(250);
-            if waited < interval {
+            if waited < interval || paused() {
                 continue;
             }
             waited = Duration::ZERO;
-            match sync::sync(&sync_db, backend1.as_ref()) {
+            let r = sync::sync(&sync_db, backend1.as_ref());
+            online1.store(r.is_ok(), Ordering::Relaxed);
+            match r {
                 Ok(r) if r.items > 0 => {
                     generation1.fetch_add(1, Ordering::Release);
                     eprintln!("{name}: {} changes", r.items);
@@ -128,6 +147,10 @@ pub fn mount(
     let (stop2, up) = (stop.clone(), shared.clone());
     threads.push(std::thread::spawn(move || {
         while !stop2.load(Ordering::Relaxed) {
+            if paused() {
+                std::thread::sleep(Duration::from_secs(1));
+                continue;
+            }
             match up.upload_next() {
                 Ok(true) => continue,
                 Ok(false) => {}
@@ -138,14 +161,16 @@ pub fn mount(
     }));
 
     // "Download everything": fetch what is missing, again after each change.
-    if mirror {
-        let (stop3, m) = (stop.clone(), shared);
+    // Files to keep here ("download everything", "keep on this device"):
+    // fetched after every change.
+    {
+        let (stop3, m) = (stop.clone(), shared.clone());
         let name = acc.name.clone();
         threads.push(std::thread::spawn(move || {
             let mut seen = u64::MAX;
             while !stop3.load(Ordering::Relaxed) {
                 let now = generation.load(Ordering::Acquire);
-                if now != seen {
+                if now != seen && !paused() {
                     seen = now;
                     let n = m.mirror_pass(&stop3);
                     if n > 0 {
@@ -160,6 +185,8 @@ pub fn mount(
     Ok(Mounted {
         _session: session,
         threads,
+        shared,
+        online,
     })
 }
 

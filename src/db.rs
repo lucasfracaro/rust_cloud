@@ -46,6 +46,9 @@ CREATE TABLE IF NOT EXISTS uploads(
     attempts INTEGER NOT NULL DEFAULT 0,
     next_try INTEGER NOT NULL DEFAULT 0
 );
+-- 'Keep on this device' (here = 1) or 'Free up space' (here = 0) chosen for
+-- an item and everything under it; the nearest choice up the tree wins.
+CREATE TABLE IF NOT EXISTS keep(id TEXT PRIMARY KEY, here INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS items_parent ON items(parent, name);
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 ";
@@ -378,24 +381,121 @@ impl Db {
         Ok(ids)
     }
 
-    /// Every cloud file reachable from the root (for "download
-    /// everything").
-    pub fn all_files(&self) -> Result<Vec<RemoteItem>> {
-        let root = self.meta(crate::sync::ROOT)?.unwrap_or_default();
-        let mut stmt = self.conn.prepare(
+    /// Records "keep on this device" (`Some(true)`), "free up space"
+    /// (`Some(false)`) or the account's default (`None`) for an item. Choices
+    /// made before for items inside it are dropped: the new one covers them.
+    pub fn set_keep(&self, id: &str, here: Option<bool>) -> Result<()> {
+        self.conn.execute(
             "WITH RECURSIVE sub(id) AS (
                  SELECT id FROM items WHERE parent = ?1
                  UNION ALL SELECT items.id FROM items JOIN sub ON items.parent = sub.id
-             )
-             SELECT id FROM items WHERE id IN sub AND is_dir = 0 AND state != 'local'",
+             ) DELETE FROM keep WHERE id IN sub",
+            [id],
         )?;
-        let ids: Vec<String> = stmt
-            .query_map([root], |r| r.get(0))?
+        match here {
+            Some(h) => self.conn.execute(
+                "INSERT INTO keep(id, here) VALUES (?1, ?2)
+                 ON CONFLICT(id) DO UPDATE SET here = excluded.here",
+                params![id, h],
+            )?,
+            None => self.conn.execute("DELETE FROM keep WHERE id = ?1", [id])?,
+        };
+        Ok(())
+    }
+
+    /// The choice that applies to an item: its own or the nearest folder's.
+    pub fn keep_of(&self, id: &str) -> Result<Option<bool>> {
+        Ok(self
+            .conn
+            .query_row(
+                "WITH RECURSIVE up(id, parent, depth) AS (
+                     SELECT id, parent, 0 FROM items WHERE id = ?1
+                     UNION ALL SELECT items.id, items.parent, up.depth + 1
+                         FROM items JOIN up ON items.id = up.parent
+                 )
+                 SELECT keep.here FROM up JOIN keep ON keep.id = up.id ORDER BY up.depth LIMIT 1",
+                [id],
+                |r| r.get::<_, bool>(0),
+            )
+            .optional()?)
+    }
+
+    /// Cloud files that should be on this computer: everything (`all`) or
+    /// what was kept, minus what was freed.
+    pub fn wanted_files(&self, all: bool) -> Result<Vec<RemoteItem>> {
+        let keep: HashMap<String, bool> = {
+            let mut stmt = self.conn.prepare("SELECT id, here FROM keep")?;
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()?
+        };
+        if !all && !keep.values().any(|h| *h) {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT id, parent, name, is_dir, size, mtime, md5, mime FROM items WHERE state != 'local'",
+        )?;
+        let items: Vec<RemoteItem> = stmt
+            .query_map([], |r| {
+                Ok(RemoteItem {
+                    id: r.get(0)?,
+                    parent: r.get(1)?,
+                    name: r.get(2)?,
+                    is_dir: r.get(3)?,
+                    size: r.get::<_, Option<i64>>(4)?.map(|s| s as u64),
+                    mtime: r.get(5)?,
+                    md5: r.get(6)?,
+                    mime: r.get(7)?,
+                    trashed: false,
+                })
+            })?
             .collect::<Result<_, _>>()?;
-        Ok(ids
+        let parent: HashMap<&str, Option<&str>> = items
             .iter()
-            .filter_map(|id| self.get(id).ok().flatten())
-            .collect())
+            .map(|i| (i.id.as_str(), i.parent.as_deref()))
+            .collect();
+        // The decision for each folder, filled in as the walk meets it.
+        let mut decided: HashMap<&str, bool> = HashMap::new();
+        let mut wanted = Vec::new();
+        for item in items.iter().filter(|i| !i.is_dir) {
+            let mut path = Vec::new();
+            let mut cur = Some(item.id.as_str());
+            let mut here = all;
+            while let Some(id) = cur {
+                if let Some(h) = keep.get(id).or_else(|| decided.get(id)) {
+                    here = *h;
+                    break;
+                }
+                path.push(id);
+                cur = parent.get(id).copied().flatten();
+            }
+            for id in path {
+                decided.insert(id, here);
+            }
+            if here {
+                wanted.push(item.clone());
+            }
+        }
+        Ok(wanted)
+    }
+
+    /// Failed upload attempts of a queued change (0 when not queued).
+    pub fn upload_attempts(&self, id: &str) -> Result<u32> {
+        Ok(self
+            .conn
+            .query_row("SELECT attempts FROM uploads WHERE id = ?1", [id], |r| {
+                r.get::<_, u32>(0)
+            })
+            .optional()?
+            .unwrap_or(0))
+    }
+
+    /// Queued changes that already failed a few times.
+    pub fn failing_uploads(&self) -> Result<u64> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM uploads WHERE attempts >= 2",
+            [],
+            |r| r.get::<_, i64>(0),
+        )? as u64)
     }
 
     pub fn pending_uploads(&self) -> Result<u64> {
@@ -467,6 +567,39 @@ pub mod tests {
         ids.sort();
         assert_eq!(ids, ["a", "b"]);
         assert_eq!(db.files_under("c").unwrap(), ["c"]);
+    }
+
+    #[test]
+    fn kept_and_freed_choices_follow_the_tree() {
+        let db = Db::open_in_memory().unwrap();
+        db.upsert(&item("d", "r", "Photos", true)).unwrap();
+        db.upsert(&item("e", "d", "Old", true)).unwrap();
+        db.upsert(&item("a", "d", "a.jpg", false)).unwrap();
+        db.upsert(&item("b", "e", "b.jpg", false)).unwrap();
+        db.upsert(&item("c", "r", "c.txt", false)).unwrap();
+        let ids = |all| {
+            let mut v: Vec<_> = db
+                .wanted_files(all)
+                .unwrap()
+                .into_iter()
+                .map(|i| i.id)
+                .collect();
+            v.sort();
+            v
+        };
+        assert!(ids(false).is_empty());
+        assert_eq!(ids(true), ["a", "b", "c"]);
+        db.set_keep("d", Some(true)).unwrap();
+        assert_eq!(ids(false), ["a", "b"]);
+        assert_eq!(db.keep_of("b").unwrap(), Some(true));
+        db.set_keep("e", Some(false)).unwrap();
+        assert_eq!(ids(false), ["a"]);
+        assert_eq!(db.keep_of("b").unwrap(), Some(false));
+        // a new choice for the folder replaces the ones inside it
+        db.set_keep("d", Some(true)).unwrap();
+        assert_eq!(ids(false), ["a", "b"]);
+        db.set_keep("d", None).unwrap();
+        assert_eq!(db.keep_of("a").unwrap(), None);
     }
 
     #[test]

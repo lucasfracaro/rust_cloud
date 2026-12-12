@@ -1,0 +1,8 @@
+{
+    "KPlugin": {
+        "Icon": "folder-cloud",
+        "MimeTypes": ["application/octet-stream", "inode/directory"],
+        "Name": "rust_cloud: keep on this device / free up space",
+        "Name[pt_BR]": "rust_cloud: manter neste dispositivo / liberar espaço"
+    }
+}

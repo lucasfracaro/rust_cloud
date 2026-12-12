@@ -6,10 +6,10 @@ pkgdesc="Google Drive and other clouds as folders in Dolphin (KDE)"
 arch=('x86_64' 'aarch64')
 url="https://github.com/lucasfracaro/rust_cloud"
 license=('MIT')
-depends=('fuse3' 'gcc-libs' 'glibc')
+depends=('fuse3' 'gcc-libs' 'glibc' 'kio' 'qt6-base')
 optdepends=('kdialog: folder picker in the setup window'
             'libsecret: keep sign-ins in the system keyring (secret-tool)')
-makedepends=('cargo' 'git')
+makedepends=('cargo' 'git' 'cmake')
 provides=('rust_cloud')
 conflicts=('rust_cloud')
 source=("git+$url.git")
@@ -24,11 +24,14 @@ pkgver() {
 build() {
     cd rust_cloud
     cargo build --release --locked
+    cmake -S dolphin -B dolphin/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr
+    cmake --build dolphin/build
 }
 
 package() {
     cd rust_cloud
     install -Dm755 target/release/rust_cloud "$pkgdir/usr/bin/rust_cloud"
     install -Dm644 packaging/rust_cloud.desktop "$pkgdir/usr/share/applications/rust_cloud.desktop"
+    DESTDIR="$pkgdir" cmake --install dolphin/build
     install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }
